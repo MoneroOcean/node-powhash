@@ -33,6 +33,12 @@ Hash parent_cv(const Hash& left, const Hash& right, const Hash& key, bool root);
 // `count * 64` bytes).  Used by Pearl V4 noise line generation.
 void keyed_hash_64_batch(const uint8_t* blocks, size_t count, const Hash& key, Hash* out);
 
+// Specialized batched keyed BLAKE3 for V4 noise line descriptors where only
+// the first 6 bytes (`side`, `factor`, little-endian u32 `line`) are non-zero
+// and bytes 6..63 are zero.
+void keyed_hash_noise_batch(uint8_t side, uint8_t factor, const uint32_t* lines,
+                            size_t count, const Hash& key, Hash* out);
+
 inline Hash hash(const std::vector<uint8_t>& data) {
     return hash(data.data(), data.size());
 }

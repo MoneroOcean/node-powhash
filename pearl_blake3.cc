@@ -302,6 +302,82 @@ void compress_64_x8_avx2(const uint8_t* blocks, const std::array<uint32_t, 8>& c
     }
 }
 
+inline void g_avx2_0(__m256i* s, size_t a, size_t b, size_t c, size_t d) {
+    s[a] = _mm256_add_epi32(s[a], s[b]);
+    s[d] = rotr32_16(_mm256_xor_si256(s[d], s[a]));
+    s[c] = _mm256_add_epi32(s[c], s[d]);
+    s[b] = rotr32_12(_mm256_xor_si256(s[b], s[c]));
+    s[a] = _mm256_add_epi32(s[a], s[b]);
+    s[d] = rotr32_8(_mm256_xor_si256(s[d], s[a]));
+    s[c] = _mm256_add_epi32(s[c], s[d]);
+    s[b] = rotr32_7(_mm256_xor_si256(s[b], s[c]));
+}
+
+inline void g_avx2_x(__m256i* s, size_t a, size_t b, size_t c, size_t d, __m256i mx) {
+    s[a] = _mm256_add_epi32(_mm256_add_epi32(s[a], s[b]), mx);
+    s[d] = rotr32_16(_mm256_xor_si256(s[d], s[a]));
+    s[c] = _mm256_add_epi32(s[c], s[d]);
+    s[b] = rotr32_12(_mm256_xor_si256(s[b], s[c]));
+    s[a] = _mm256_add_epi32(s[a], s[b]);
+    s[d] = rotr32_8(_mm256_xor_si256(s[d], s[a]));
+    s[c] = _mm256_add_epi32(s[c], s[d]);
+    s[b] = rotr32_7(_mm256_xor_si256(s[b], s[c]));
+}
+
+inline void g_avx2_y(__m256i* s, size_t a, size_t b, size_t c, size_t d, __m256i my) {
+    s[a] = _mm256_add_epi32(s[a], s[b]);
+    s[d] = rotr32_16(_mm256_xor_si256(s[d], s[a]));
+    s[c] = _mm256_add_epi32(s[c], s[d]);
+    s[b] = rotr32_12(_mm256_xor_si256(s[b], s[c]));
+    s[a] = _mm256_add_epi32(_mm256_add_epi32(s[a], s[b]), my);
+    s[d] = rotr32_8(_mm256_xor_si256(s[d], s[a]));
+    s[c] = _mm256_add_epi32(s[c], s[d]);
+    s[b] = rotr32_7(_mm256_xor_si256(s[b], s[c]));
+}
+
+void compress_noise_x8_avx2(__m256i m0, __m256i m1, const std::array<uint32_t, 8>& cv_key, Hash* out) {
+    __m256i s[16];
+    for (size_t i = 0; i < 8; ++i) s[i] = _mm256_set1_epi32(static_cast<int32_t>(cv_key[i]));
+    for (size_t i = 0; i < 4; ++i) s[8 + i] = _mm256_set1_epi32(static_cast<int32_t>(IV[i]));
+    s[12] = _mm256_setzero_si256();
+    s[13] = _mm256_setzero_si256();
+    s[14] = _mm256_set1_epi32(static_cast<int32_t>(BLOCK_LEN));
+    s[15] = _mm256_set1_epi32(static_cast<int32_t>(KEYED_HASH | CHUNK_START | CHUNK_END | ROOT));
+
+    // Only m[0] and m[1] are non-zero; skip all 14 zero message additions per round.
+    // Round 0: (0,1)
+    g_avx2(s, 0, 4, 8, 12, m0, m1); g_avx2_0(s, 1, 5, 9, 13); g_avx2_0(s, 2, 6, 10, 14); g_avx2_0(s, 3, 7, 11, 15);
+    g_avx2_0(s, 0, 5, 10, 15); g_avx2_0(s, 1, 6, 11, 12); g_avx2_0(s, 2, 7, 8, 13); g_avx2_0(s, 3, 4, 9, 14);
+    // Round 1: m[0] at pos 5 (col2 y), m[1] at pos 8 (diag0 x)
+    g_avx2_0(s, 0, 4, 8, 12); g_avx2_0(s, 1, 5, 9, 13); g_avx2_y(s, 2, 6, 10, 14, m0); g_avx2_0(s, 3, 7, 11, 15);
+    g_avx2_x(s, 0, 5, 10, 15, m1); g_avx2_0(s, 1, 6, 11, 12); g_avx2_0(s, 2, 7, 8, 13); g_avx2_0(s, 3, 4, 9, 14);
+    // Round 2: m[0] at pos 11 (diag1 y), m[1] at pos 15 (diag3 y)
+    g_avx2_0(s, 0, 4, 8, 12); g_avx2_0(s, 1, 5, 9, 13); g_avx2_0(s, 2, 6, 10, 14); g_avx2_0(s, 3, 7, 11, 15);
+    g_avx2_0(s, 0, 5, 10, 15); g_avx2_y(s, 1, 6, 11, 12, m0); g_avx2_0(s, 2, 7, 8, 13); g_avx2_y(s, 3, 4, 9, 14, m1);
+    // Round 3: m[0] at pos 9 (diag0 y), m[1] at pos 14 (diag3 x)
+    g_avx2_0(s, 0, 4, 8, 12); g_avx2_0(s, 1, 5, 9, 13); g_avx2_0(s, 2, 6, 10, 14); g_avx2_0(s, 3, 7, 11, 15);
+    g_avx2_y(s, 0, 5, 10, 15, m0); g_avx2_0(s, 1, 6, 11, 12); g_avx2_0(s, 2, 7, 8, 13); g_avx2_x(s, 3, 4, 9, 14, m1);
+    // Round 4: m[0] at pos 12 (diag2 x), m[1] at pos 13 (diag2 y)
+    g_avx2_0(s, 0, 4, 8, 12); g_avx2_0(s, 1, 5, 9, 13); g_avx2_0(s, 2, 6, 10, 14); g_avx2_0(s, 3, 7, 11, 15);
+    g_avx2_0(s, 0, 5, 10, 15); g_avx2_0(s, 1, 6, 11, 12); g_avx2(s, 2, 7, 8, 13, m0, m1); g_avx2_0(s, 3, 4, 9, 14);
+    // Round 5: m[1] at pos 7 (col3 y), m[0] at pos 10 (diag1 x)
+    g_avx2_0(s, 0, 4, 8, 12); g_avx2_0(s, 1, 5, 9, 13); g_avx2_0(s, 2, 6, 10, 14); g_avx2_y(s, 3, 7, 11, 15, m1);
+    g_avx2_0(s, 0, 5, 10, 15); g_avx2_x(s, 1, 6, 11, 12, m0); g_avx2_0(s, 2, 7, 8, 13); g_avx2_0(s, 3, 4, 9, 14);
+    // Round 6: m[0] at pos 3 (col1 y), m[1] at pos 4 (col2 x)
+    g_avx2_0(s, 0, 4, 8, 12); g_avx2_y(s, 1, 5, 9, 13, m0); g_avx2_x(s, 2, 6, 10, 14, m1); g_avx2_0(s, 3, 7, 11, 15);
+    g_avx2_0(s, 0, 5, 10, 15); g_avx2_0(s, 1, 6, 11, 12); g_avx2_0(s, 2, 7, 8, 13); g_avx2_0(s, 3, 4, 9, 14);
+
+    alignas(32) uint32_t o_buf[8][8];
+    for (size_t i = 0; i < 8; ++i) {
+        _mm256_store_si256(reinterpret_cast<__m256i*>(o_buf[i]), _mm256_xor_si256(s[i], s[i + 8]));
+    }
+    for (size_t lane = 0; lane < 8; ++lane) {
+        for (size_t w = 0; w < 8; ++w) {
+            store32(out[lane].data() + w * 4, o_buf[w][lane]);
+        }
+    }
+}
+
 } // namespace
 #endif
 
@@ -315,6 +391,39 @@ void keyed_hash_64_batch(const uint8_t* blocks, size_t count, const Hash& key, H
 #endif
     for (; i < count; ++i) {
         out[i] = hash_chunk_mode(blocks + i * BLOCK_LEN, BLOCK_LEN, 0, cv_key, KEYED_HASH, true);
+    }
+}
+
+void keyed_hash_noise_batch(uint8_t side, uint8_t factor, const uint32_t* lines,
+                            size_t count, const Hash& key, Hash* out) {
+    const auto cv_key = key_words(key);
+    size_t i = 0;
+#if defined(__AVX2__)
+    const uint32_t prefix = static_cast<uint32_t>(side) | (static_cast<uint32_t>(factor) << 8);
+    const __m256i v_prefix = _mm256_set1_epi32(static_cast<int32_t>(prefix));
+    for (; i + 8 <= count; i += 8) {
+        __m256i v_lines;
+        if (lines) {
+            v_lines = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(lines + i));
+        } else {
+            const int32_t base = static_cast<int32_t>(i);
+            v_lines = _mm256_add_epi32(_mm256_set1_epi32(base), _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7));
+        }
+        const __m256i m0 = _mm256_or_si256(v_prefix, _mm256_slli_epi32(v_lines, 16));
+        const __m256i m1 = _mm256_srli_epi32(v_lines, 16);
+        compress_noise_x8_avx2(m0, m1, cv_key, out + i);
+    }
+#endif
+    uint8_t block[BLOCK_LEN]{};
+    block[0] = side;
+    block[1] = factor;
+    for (; i < count; ++i) {
+        const uint32_t line = lines ? lines[i] : static_cast<uint32_t>(i);
+        block[2] = static_cast<uint8_t>(line);
+        block[3] = static_cast<uint8_t>(line >> 8);
+        block[4] = static_cast<uint8_t>(line >> 16);
+        block[5] = static_cast<uint8_t>(line >> 24);
+        out[i] = hash_chunk_mode(block, BLOCK_LEN, 0, cv_key, KEYED_HASH, true);
     }
 }
 

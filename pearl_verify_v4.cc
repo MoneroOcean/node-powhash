@@ -856,6 +856,7 @@ inline bool bf16_fma(uint16_t a, uint16_t b, uint16_t c, uint16_t* out) {
     return f32_to_bf16(rounded, out);
 }
 
+#if !(defined(__AVX2__) && defined(__FMA__))
 inline bool fp32_fma(float a, float b, float c, float* out) {
 #if defined(__FMA__) || defined(__ARM_FEATURE_FMA)
     const float rounded = std::fmaf(a, b, c);
@@ -880,6 +881,7 @@ inline bool fp32_fma(float a, float b, float c, float* out) {
     return true;
 #endif
 }
+#endif
 
 inline uint64_t floor_sqrt_u64(uint64_t value) {
     if (value < (1ull << 52)) {
@@ -1154,6 +1156,65 @@ GFloat windowed_group_sum(const GFloat* values, size_t count, uint16_t sig_width
     return normalize_windowed_acc(acc, max_exp, sig_width);
 }
 
+#if defined(__AVX2__)
+// Exact 8-wide AVX2 RNE float32 -> BF16 conversion.  Returns false if any lane
+// is non-finite or rounds to infinity.
+inline bool f32_to_bf16_x8_avx2(__m256 v, uint16_t out[8]) {
+    const __m256i raw = _mm256_castps_si256(v);
+    const __m256i exp_mask = _mm256_set1_epi32(0x7f800000);
+    const __m256i nonfinite = _mm256_cmpeq_epi32(_mm256_and_si256(raw, exp_mask), exp_mask);
+    if (_mm256_movemask_epi8(nonfinite) != 0) return false;
+    const __m256i lsb = _mm256_and_si256(_mm256_srli_epi32(raw, 16), _mm256_set1_epi32(1));
+    const __m256i rounded = _mm256_add_epi32(_mm256_add_epi32(raw, _mm256_set1_epi32(0x7fff)), lsb);
+    const __m256i bf_nonfinite = _mm256_cmpeq_epi32(_mm256_and_si256(rounded, exp_mask), exp_mask);
+    if (_mm256_movemask_epi8(bf_nonfinite) != 0) return false;
+    const __m256i bf32 = _mm256_srli_epi32(rounded, 16);
+    const __m128i lo = _mm256_castsi256_si128(bf32);
+    const __m128i hi = _mm256_extracti128_si256(bf32, 1);
+    const __m128i packed = _mm_packus_epi32(lo, hi);
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(out), packed);
+    return true;
+}
+
+// Exact 8-wide AVX2 RNE float32 -> FP8 E4M3FN conversion (matches scalar
+// `f32_to_fp8` bit-for-bit across all finite floats including subnormals,
+// ties-to-even, and clamping to +/-448.0 = 0x7e/0xfe).
+inline bool f32_to_fp8_x8_avx2(__m256 v, uint8_t out[8]) {
+    const __m256i raw = _mm256_castps_si256(v);
+    const __m256i exp_mask = _mm256_set1_epi32(0x7f800000);
+    const __m256i nonfinite = _mm256_cmpeq_epi32(_mm256_and_si256(raw, exp_mask), exp_mask);
+    if (_mm256_movemask_epi8(nonfinite) != 0) return false;
+
+    const __m256i sign = _mm256_and_si256(_mm256_srli_epi32(raw, 24), _mm256_set1_epi32(0x80));
+    const __m256i abs_bits = _mm256_and_si256(raw, _mm256_set1_epi32(0x7fffffff));
+    const __m256 abs_f = _mm256_castsi256_ps(abs_bits);
+
+    // Subnormal path (|x| < 2^-6, i.e., abs_bits < 0x3c800000): RNE(|x| * 512).
+    const __m256 scaled = _mm256_mul_ps(abs_f, _mm256_set1_ps(512.0f));
+    const __m256i sub_mag = _mm256_cvtps_epi32(
+        _mm256_round_ps(scaled, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+
+    // Normal path (abs_bits >= 0x3c800000): add RNE bias, shift >> 20, subtract 120<<3, clamp to 0x7e.
+    // Clamp abs_bits first so `abs_bits + 0x80000` never overflows int32 for huge floats.
+    const __m256i norm_clamped = _mm256_min_epi32(abs_bits, _mm256_set1_epi32(0x43f00000));
+    const __m256i lsb = _mm256_and_si256(_mm256_srli_epi32(norm_clamped, 20), _mm256_set1_epi32(1));
+    const __m256i adj = _mm256_add_epi32(_mm256_add_epi32(norm_clamped, _mm256_set1_epi32(0x7ffff)), lsb);
+    const __m256i norm_raw = _mm256_sub_epi32(_mm256_srli_epi32(adj, 20), _mm256_set1_epi32(120 << 3));
+    const __m256i norm_mag = _mm256_min_epi32(norm_raw, _mm256_set1_epi32(0x7e));
+
+    const __m256i is_sub = _mm256_cmpgt_epi32(_mm256_set1_epi32(0x3c800000), abs_bits);
+    const __m256i mag = _mm256_blendv_epi8(norm_mag, sub_mag, is_sub);
+    const __m256i code32 = _mm256_or_si256(sign, mag);
+
+    const __m128i lo = _mm256_castsi256_si128(code32);
+    const __m128i hi = _mm256_extracti128_si256(code32, 1);
+    const __m128i p16 = _mm_packus_epi32(lo, hi);
+    const __m128i p8 = _mm_packus_epi16(p16, p16);
+    std::memcpy(out, &p8, 8);
+    return true;
+}
+#endif
+
 // Exact 32-product FP8 windowed sum with optional f32 carry, templated on
 // `SIG_WIDTH` (26 for B200, 14 for H100).  Bit-identical to
 // `windowed_group_sum([carry?, prod_0..prod_31], SIG_WIDTH)`.
@@ -1199,39 +1260,39 @@ inline GFloat windowed_dot32_fp8(const uint8_t* a_sig, const int8_t* a_exp, cons
     const __m256i vb_sgn = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b_sgn));
     const __m256i vp_sgn = _mm256_xor_si256(va_sgn, vb_sgn);
 
-    auto accum_8 = [&](const __m128i as8, const __m128i bs8, const __m128i pe8, const __m128i ps8,
-                       __m256i& acc_lo, __m256i& acc_hi) {
-        const __m256i as32 = _mm256_cvtepu8_epi32(as8);
-        const __m256i bs32 = _mm256_cvtepu8_epi32(bs8);
-        const __m256i prod = _mm256_slli_epi32(_mm256_mullo_epi32(as32, bs32), PROD_SHIFT);
+    // 16-wide u16 multiplies (`sig_a * sig_b <= 225`) instead of 4x 32-bit multiplies.
+    const __m256i prod16_lo = _mm256_mullo_epi16(
+        _mm256_cvtepu8_epi16(_mm256_castsi256_si128(va_sig)),
+        _mm256_cvtepu8_epi16(_mm256_castsi256_si128(vb_sig)));
+    const __m256i prod16_hi = _mm256_mullo_epi16(
+        _mm256_cvtepu8_epi16(_mm256_extracti128_si256(va_sig, 1)),
+        _mm256_cvtepu8_epi16(_mm256_extracti128_si256(vb_sig, 1)));
+
+    // Sum 4 chunks into a single int32 vector: max per-lane magnitude is
+    // 4 * (225 << 19) = 471,859,200 < 2^29, so signed int32 never overflows.
+    auto accum_8 = [&](const __m128i p16, const __m128i pe8, const __m128i ps8, __m256i& acc32) {
+        const __m256i prod = _mm256_slli_epi32(_mm256_cvtepu16_epi32(p16), PROD_SHIFT);
         const __m256i sh = _mm256_sub_epi32(v_max, _mm256_cvtepi8_epi32(pe8));
-        // For x86 AVX2 vpsrlvd, any shift >= 32 (including zero terms with exp <= -56) yields 0.
         const __m256i aligned = _mm256_srlv_epi32(prod, sh);
         const __m256i sgn32 = _mm256_cvtepi8_epi32(ps8);
         const __m256i signed_v = _mm256_sub_epi32(_mm256_xor_si256(aligned, sgn32), sgn32);
-        acc_lo = _mm256_add_epi64(acc_lo, _mm256_cvtepi32_epi64(_mm256_castsi256_si128(signed_v)));
-        acc_hi = _mm256_add_epi64(acc_hi, _mm256_cvtepi32_epi64(_mm256_extracti128_si256(signed_v, 1)));
+        acc32 = _mm256_add_epi32(acc32, signed_v);
     };
 
-    __m256i acc_lo = _mm256_setzero_si256();
-    __m256i acc_hi = _mm256_setzero_si256();
-    const __m128i as_lo = _mm256_castsi256_si128(va_sig);
-    const __m128i as_hi = _mm256_extracti128_si256(va_sig, 1);
-    const __m128i bs_lo = _mm256_castsi256_si128(vb_sig);
-    const __m128i bs_hi = _mm256_extracti128_si256(vb_sig, 1);
     const __m128i pe_lo = _mm256_castsi256_si128(vp_exp);
     const __m128i pe_hi = _mm256_extracti128_si256(vp_exp, 1);
     const __m128i ps_lo = _mm256_castsi256_si128(vp_sgn);
     const __m128i ps_hi = _mm256_extracti128_si256(vp_sgn, 1);
 
-    accum_8(as_lo, bs_lo, pe_lo, ps_lo, acc_lo, acc_hi);
-    accum_8(_mm_srli_si128(as_lo, 8), _mm_srli_si128(bs_lo, 8),
-            _mm_srli_si128(pe_lo, 8), _mm_srli_si128(ps_lo, 8), acc_lo, acc_hi);
-    accum_8(as_hi, bs_hi, pe_hi, ps_hi, acc_lo, acc_hi);
-    accum_8(_mm_srli_si128(as_hi, 8), _mm_srli_si128(bs_hi, 8),
-            _mm_srli_si128(pe_hi, 8), _mm_srli_si128(ps_hi, 8), acc_lo, acc_hi);
+    __m256i acc32 = _mm256_setzero_si256();
+    accum_8(_mm256_castsi256_si128(prod16_lo), pe_lo, ps_lo, acc32);
+    accum_8(_mm256_extracti128_si256(prod16_lo, 1), _mm_srli_si128(pe_lo, 8), _mm_srli_si128(ps_lo, 8), acc32);
+    accum_8(_mm256_castsi256_si128(prod16_hi), pe_hi, ps_hi, acc32);
+    accum_8(_mm256_extracti128_si256(prod16_hi, 1), _mm_srli_si128(pe_hi, 8), _mm_srli_si128(ps_hi, 8), acc32);
 
-    const __m256i sum4 = _mm256_add_epi64(acc_lo, acc_hi);
+    const __m256i sum4 = _mm256_add_epi64(
+        _mm256_cvtepi32_epi64(_mm256_castsi256_si128(acc32)),
+        _mm256_cvtepi32_epi64(_mm256_extracti128_si256(acc32, 1)));
     const __m128i sum2 = _mm_add_epi64(_mm256_castsi256_si128(sum4), _mm256_extracti128_si256(sum4, 1));
     alignas(16) int64_t lanes2[2];
     _mm_store_si128(reinterpret_cast<__m128i*>(lanes2), sum2);
@@ -1323,8 +1384,45 @@ bool noise_matmul_fp8(Device device, const uint8_t* e, const uint8_t* f,
     const DecodedFp8 df = decode_fp8_array(f, k * V4_RANK);
     out->resize(num_rows * k);
     float* dst = out->data();
+    // Process 4 rows of E per pass over F so each 32-byte F slice stays hot in L1.
     if (device == Device::B200) {
-        for (size_t i = 0; i < num_rows; ++i) {
+        size_t i = 0;
+        for (; i + 4 <= num_rows; i += 4) {
+            const uint8_t* es0 = de.sig.data() + (i + 0) * V4_RANK;
+            const int8_t*  ee0 = de.exp.data() + (i + 0) * V4_RANK;
+            const int8_t*  eg0 = de.sgn.data() + (i + 0) * V4_RANK;
+            const uint8_t* es1 = de.sig.data() + (i + 1) * V4_RANK;
+            const int8_t*  ee1 = de.exp.data() + (i + 1) * V4_RANK;
+            const int8_t*  eg1 = de.sgn.data() + (i + 1) * V4_RANK;
+            const uint8_t* es2 = de.sig.data() + (i + 2) * V4_RANK;
+            const int8_t*  ee2 = de.exp.data() + (i + 2) * V4_RANK;
+            const int8_t*  eg2 = de.sgn.data() + (i + 2) * V4_RANK;
+            const uint8_t* es3 = de.sig.data() + (i + 3) * V4_RANK;
+            const int8_t*  ee3 = de.exp.data() + (i + 3) * V4_RANK;
+            const int8_t*  eg3 = de.sgn.data() + (i + 3) * V4_RANK;
+            float* r0 = dst + (i + 0) * k;
+            float* r1 = dst + (i + 1) * k;
+            float* r2 = dst + (i + 2) * k;
+            float* r3 = dst + (i + 3) * k;
+            for (size_t j = 0; j < k; ++j) {
+                const size_t fo = j * V4_RANK;
+                const uint8_t* fs = df.sig.data() + fo;
+                const int8_t*  fe = df.exp.data() + fo;
+                const int8_t*  fg = df.sgn.data() + fo;
+                float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
+                if (!gfloat_to_f32(windowed_dot32_fp8<B200_FP8_WIDTH, false>(es0, ee0, eg0, fs, fe, fg, nullptr), &v0) ||
+                    !gfloat_to_f32(windowed_dot32_fp8<B200_FP8_WIDTH, false>(es1, ee1, eg1, fs, fe, fg, nullptr), &v1) ||
+                    !gfloat_to_f32(windowed_dot32_fp8<B200_FP8_WIDTH, false>(es2, ee2, eg2, fs, fe, fg, nullptr), &v2) ||
+                    !gfloat_to_f32(windowed_dot32_fp8<B200_FP8_WIDTH, false>(es3, ee3, eg3, fs, fe, fg, nullptr), &v3)) {
+                    return false;
+                }
+                r0[j] = v0 == 0.0f ? 0.0f : v0;
+                r1[j] = v1 == 0.0f ? 0.0f : v1;
+                r2[j] = v2 == 0.0f ? 0.0f : v2;
+                r3[j] = v3 == 0.0f ? 0.0f : v3;
+            }
+        }
+        for (; i < num_rows; ++i) {
             const size_t eo = i * V4_RANK;
             const uint8_t* e_sig = de.sig.data() + eo;
             const int8_t* e_exp = de.exp.data() + eo;
@@ -1364,11 +1462,23 @@ bool noise_matmul_fp8(Device device, const uint8_t* e, const uint8_t* f,
 }
 
 inline bool finish_noise_line_from_xof(const Hash& xof, uint8_t out[V4_RANK]) {
+#if defined(__AVX2__)
+    const __m256i vx = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xof.data()));
+    const __m256i vmag_b = _mm256_add_epi8(_mm256_and_si256(vx, _mm256_set1_epi8(0x7f)), _mm256_set1_epi8(1));
+    const __m256i mag_lo = _mm256_cvtepu8_epi16(_mm256_castsi256_si128(vmag_b));
+    const __m256i mag_hi = _mm256_cvtepu8_epi16(_mm256_extracti128_si256(vmag_b, 1));
+    const __m256i sq_sum8 = _mm256_add_epi32(_mm256_madd_epi16(mag_lo, mag_lo), _mm256_madd_epi16(mag_hi, mag_hi));
+    const __m128i sq4 = _mm_add_epi32(_mm256_castsi256_si128(sq_sum8), _mm256_extracti128_si256(sq_sum8, 1));
+    const __m128i sq2 = _mm_add_epi32(sq4, _mm_srli_si128(sq4, 8));
+    const __m128i sq1 = _mm_add_epi32(sq2, _mm_srli_si128(sq2, 4));
+    const uint64_t sumsq = static_cast<uint64_t>(static_cast<uint32_t>(_mm_cvtsi128_si32(sq1)));
+#else
     uint64_t sumsq = 0;
     for (size_t i = 0; i < V4_RANK; ++i) {
         const uint64_t mag = static_cast<uint64_t>(xof[i] & 0x7fu) + 1u;
         sumsq += mag * mag;
     }
+#endif
     const uint64_t norm_scaled = floor_sqrt_u64(sumsq * 1024ull);
     uint16_t numer = 0, denom = 0, scale = 0;
     if (!f32_to_bf16(8192.0f, &numer) ||
@@ -1377,6 +1487,37 @@ inline bool finish_noise_line_from_xof(const Hash& xof, uint8_t out[V4_RANK]) {
         return false;
     }
     const float scale_f = bf16_to_f32(scale);
+#if defined(__AVX2__)
+    const __m256 v_scale = _mm256_set1_ps(scale_f);
+    const __m256i exp_mask = _mm256_set1_epi32(0x7f800000);
+    const __m256i sign_bit = _mm256_set1_epi32(static_cast<int32_t>(0x80000000u));
+    auto convert_8 = [&](const __m128i raw8, const __m128i mag8, uint8_t dst[8]) -> bool {
+        const __m256i r32 = _mm256_cvtepu8_epi32(raw8);
+        const __m256i m32 = _mm256_cvtepu8_epi32(mag8);
+        const __m256i sgn = _mm256_slli_epi32(_mm256_and_si256(r32, _mm256_set1_epi32(0x80)), 24);
+        const __m256 xf = _mm256_or_ps(_mm256_cvtepi32_ps(m32), _mm256_castsi256_ps(sgn));
+        const __m256 prod = _mm256_mul_ps(xf, v_scale);
+        const __m256i bits = _mm256_castps_si256(prod);
+        if (_mm256_movemask_epi8(_mm256_cmpeq_epi32(_mm256_and_si256(bits, exp_mask), exp_mask)) != 0) return false;
+        const __m256i lsb = _mm256_and_si256(_mm256_srli_epi32(bits, 16), _mm256_set1_epi32(1));
+        const __m256i rounded = _mm256_add_epi32(_mm256_add_epi32(bits, _mm256_set1_epi32(0x7fff)), lsb);
+        if (_mm256_movemask_epi8(_mm256_cmpeq_epi32(_mm256_and_si256(rounded, exp_mask), exp_mask)) != 0) return false;
+        const __m256 bf_as_f32 = _mm256_castsi256_ps(_mm256_and_si256(rounded, _mm256_set1_epi32(static_cast<int32_t>(0xffff0000u))));
+        (void)sign_bit;
+        return f32_to_fp8_x8_avx2(bf_as_f32, dst);
+    };
+    const __m128i x_lo = _mm256_castsi256_si128(vx);
+    const __m128i x_hi = _mm256_extracti128_si256(vx, 1);
+    const __m128i m_lo = _mm256_castsi256_si128(vmag_b);
+    const __m128i m_hi = _mm256_extracti128_si256(vmag_b, 1);
+    if (!convert_8(x_lo, m_lo, out) ||
+        !convert_8(_mm_srli_si128(x_lo, 8), _mm_srli_si128(m_lo, 8), out + 8) ||
+        !convert_8(x_hi, m_hi, out + 16) ||
+        !convert_8(_mm_srli_si128(x_hi, 8), _mm_srli_si128(m_hi, 8), out + 24)) {
+        return false;
+    }
+    return true;
+#else
     for (size_t i = 0; i < V4_RANK; ++i) {
         // |xi| in [1..128] is exact in BF16 (<= 7 significand bits).
         const int xi = ((xof[i] & 0x80u) ? -1 : 1) * static_cast<int>((xof[i] & 0x7fu) + 1u);
@@ -1387,26 +1528,22 @@ inline bool finish_noise_line_from_xof(const Hash& xof, uint8_t out[V4_RANK]) {
         }
     }
     return true;
+#endif
 }
 
 bool sample_noise_lines(const Hash& line_key, uint8_t side, uint8_t factor,
                         const uint32_t* lines, size_t count, uint8_t* out) {
     constexpr size_t BATCH = 64;
-    uint8_t materials[BATCH * 64]{};
     Hash xofs[BATCH];
     for (size_t base = 0; base < count; base += BATCH) {
         const size_t n = std::min(BATCH, count - base);
-        for (size_t b = 0; b < n; ++b) {
-            uint8_t* m = materials + b * 64;
-            const uint32_t line = lines ? lines[base + b] : static_cast<uint32_t>(base + b);
-            m[0] = side;
-            m[1] = factor;
-            m[2] = static_cast<uint8_t>(line);
-            m[3] = static_cast<uint8_t>(line >> 8);
-            m[4] = static_cast<uint8_t>(line >> 16);
-            m[5] = static_cast<uint8_t>(line >> 24);
+        if (lines) {
+            pearl_blake3::keyed_hash_noise_batch(side, factor, lines + base, n, line_key, xofs);
+        } else {
+            uint32_t seq[BATCH];
+            for (size_t b = 0; b < n; ++b) seq[b] = static_cast<uint32_t>(base + b);
+            pearl_blake3::keyed_hash_noise_batch(side, factor, seq, n, line_key, xofs);
         }
-        pearl_blake3::keyed_hash_64_batch(materials, n, line_key, xofs);
         for (size_t b = 0; b < n; ++b) {
             if (!finish_noise_line_from_xof(xofs[b], out + (base + b) * V4_RANK)) {
                 return false;
@@ -1446,12 +1583,28 @@ bool open_and_noisy_quantize_side(Device device, uint32_t k,
 
     out->clean.resize(num_rows * k);
     for (size_t i = 0; i < num_rows; ++i) {
-        for (size_t j = 0; j < k; ++j) {
-            const float val = static_cast<float>(ints[i * k + j]) * bf16_to_f32(scales[i * n_blocks + j / V4_BLOCK_SIZE]);
-            if (!f32_to_bf16(val, &out->clean[i * k + j])) {
+        const int8_t* int_row = ints.data() + i * k;
+        const uint16_t* scale_row = scales.data() + i * n_blocks;
+        uint16_t* clean_row = out->clean.data() + i * k;
+        for (size_t blk = 0; blk < n_blocks; ++blk) {
+            const float sc = bf16_to_f32(scale_row[blk]);
+            const size_t base = blk * V4_BLOCK_SIZE;
+#if defined(__AVX2__)
+            const __m128i b8 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(int_row + base));
+            const __m256 vf = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(b8)), _mm256_set1_ps(sc));
+            if (!f32_to_bf16_x8_avx2(vf, clean_row + base)) {
                 *error = "non-finite opened prequant BF16 value";
                 return false;
             }
+#else
+            for (size_t u = 0; u < V4_BLOCK_SIZE; ++u) {
+                const float val = static_cast<float>(int_row[base + u]) * sc;
+                if (!f32_to_bf16(val, &clean_row[base + u])) {
+                    *error = "non-finite opened prequant BF16 value";
+                    return false;
+                }
+            }
+#endif
         }
     }
 
@@ -1515,14 +1668,39 @@ bool open_and_noisy_quantize_side(Device device, uint32_t k,
             *error = "downscaling requires finite scaled_rms >= 4";
             return false;
         }
-        for (size_t j = 0; j < k; ++j) {
-            const float signal = (alpha_f * bf16_to_f32(scales[i * n_blocks + j / V4_BLOCK_SIZE])) *
-                                 static_cast<float>(ints[i * k + j]);
-            if (!fp32_fma(beta_f, noise[i * k + j], signal, &mixed[i * k + j])) {
+        const int8_t* int_row = ints.data() + i * k;
+        const uint16_t* scale_row = scales.data() + i * n_blocks;
+        const float* noise_row = noise.data() + i * k;
+        float* mixed_row = mixed.data() + i * k;
+#if defined(__AVX2__) && defined(__FMA__)
+        const __m256 v_beta = _mm256_set1_ps(beta_f);
+        const __m256i exp_mask = _mm256_set1_epi32(0x7f800000);
+        for (size_t blk = 0; blk < n_blocks; ++blk) {
+            const float alpha_sc = alpha_f * bf16_to_f32(scale_row[blk]);
+            const size_t base = blk * V4_BLOCK_SIZE;
+            const __m128i b8 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(int_row + base));
+            const __m256 sig = _mm256_mul_ps(_mm256_set1_ps(alpha_sc), _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(b8)));
+            const __m256 res = _mm256_fmadd_ps(v_beta, _mm256_loadu_ps(noise_row + base), sig);
+            const __m256i nonfin = _mm256_cmpeq_epi32(_mm256_and_si256(_mm256_castps_si256(res), exp_mask), exp_mask);
+            if (_mm256_movemask_epi8(nonfin) != 0) {
                 *error = "mixed value overflow";
                 return false;
             }
+            _mm256_storeu_ps(mixed_row + base, res);
         }
+#else
+        for (size_t blk = 0; blk < n_blocks; ++blk) {
+            const float alpha_sc = alpha_f * bf16_to_f32(scale_row[blk]);
+            const size_t base = blk * V4_BLOCK_SIZE;
+            for (size_t u = 0; u < V4_BLOCK_SIZE; ++u) {
+                const float signal = alpha_sc * static_cast<float>(int_row[base + u]);
+                if (!fp32_fma(beta_f, noise_row[base + u], signal, &mixed_row[base + u])) {
+                    *error = "mixed value overflow";
+                    return false;
+                }
+            }
+        }
+#endif
     }
 
     // Downscale rewrite.
@@ -1534,22 +1712,51 @@ bool open_and_noisy_quantize_side(Device device, uint32_t k,
         const float g_val = scaled_rms[i] >= 8.0f ? gs_pair.first : gs_pair.second;
         uint8_t gs_magn = 0;
         if (!f32_to_fp8(g_val * scaled_rms[i], &gs_magn)) { *error = "downscale bound overflow"; return false; }
-        for (size_t j = 0; j < k; ++j) {
-            const size_t idx = i * k + j;
-            uint8_t code = 0;
-            if (!f32_to_fp8(mixed[idx], &code)) { *error = "mixed quantization failed"; return false; }
-            const size_t group_start = i * k + (j - (j % 4));
-            const uint32_t coin_field = (f2u(mixed[group_start]) >> 8) & 0x7fu;
-            if ((code & 0x7fu) < gs_magn && coin_field < 112u) {
-                const uint8_t rewritten = static_cast<uint8_t>((code & 0x80u) |
-                                                               (static_cast<uint8_t>(exp_unbiased) << 3) |
-                                                               ((code & 0x07u) | 1u));
-                // fp8 -> f32 -> fp8 is exact for all valid non-NaN codes.
-                out->noised[idx] = rewritten;
+        const uint8_t exp_shifted = static_cast<uint8_t>(exp_unbiased) << 3;
+        const float* mixed_row = mixed.data() + i * k;
+        uint8_t* noised_row = out->noised.data() + i * k;
+#if defined(__AVX2__)
+        for (size_t j = 0; j < k; j += 8) {
+            uint8_t codes[8];
+            if (!f32_to_fp8_x8_avx2(_mm256_loadu_ps(mixed_row + j), codes)) {
+                *error = "mixed quantization failed";
+                return false;
+            }
+            const bool coin0 = ((f2u(mixed_row[j]) >> 8) & 0x7fu) < 112u;
+            const bool coin1 = ((f2u(mixed_row[j + 4]) >> 8) & 0x7fu) < 112u;
+            if (coin0) {
+                for (size_t u = 0; u < 4; ++u) {
+                    const uint8_t code = codes[u];
+                    noised_row[j + u] = (code & 0x7fu) < gs_magn
+                        ? static_cast<uint8_t>((code & 0x80u) | exp_shifted | ((code & 0x07u) | 1u))
+                        : code;
+                }
             } else {
-                out->noised[idx] = code;
+                std::memcpy(noised_row + j, codes, 4);
+            }
+            if (coin1) {
+                for (size_t u = 4; u < 8; ++u) {
+                    const uint8_t code = codes[u];
+                    noised_row[j + u] = (code & 0x7fu) < gs_magn
+                        ? static_cast<uint8_t>((code & 0x80u) | exp_shifted | ((code & 0x07u) | 1u))
+                        : code;
+                }
+            } else {
+                std::memcpy(noised_row + j + 4, codes + 4, 4);
             }
         }
+#else
+        for (size_t j = 0; j < k; ++j) {
+            uint8_t code = 0;
+            if (!f32_to_fp8(mixed_row[j], &code)) { *error = "mixed quantization failed"; return false; }
+            const uint32_t coin_field = (f2u(mixed_row[j - (j % 4)]) >> 8) & 0x7fu;
+            if ((code & 0x7fu) < gs_magn && coin_field < 112u) {
+                noised_row[j] = static_cast<uint8_t>((code & 0x80u) | exp_shifted | ((code & 0x07u) | 1u));
+            } else {
+                noised_row[j] = code;
+            }
+        }
+#endif
     }
     return true;
 }
@@ -1777,12 +1984,28 @@ bool evaluate_jackpot_policy(Device device, const BuiltSide& a, const BuiltSide&
                 const uint64_t e_grid = grid_exponent_from_binades(Device::B200, has_mag, mag_exp, has_mag, mag_exp);
                 if (e_grid != 0) {
                     const uint64_t thresh64 = 128 * e_grid + SKIP_THRESHOLD_OFFSET;
-                    if (thresh64 <= 0xffffffffull) {
+                    if (thresh64 <= 0x7fffffffull) {
                         const uint32_t thresh = static_cast<uint32_t>(thresh64);
                         uint32_t local_skip = 0;
+#if defined(__AVX2__)
+                        const __m256i v_thresh = _mm256_set1_epi32(static_cast<int32_t>(thresh));
+                        __m256i v_cnt = _mm256_setzero_si256();
+                        for (size_t u = 0; u < k; u += 8) {
+                            const __m256i sum = _mm256_add_epi32(
+                                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(la_row + u)),
+                                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(lb_row + u)));
+                            // Values < 2^20; signed cmpgt returns -1 for sum < thresh, so sub adds +1.
+                            v_cnt = _mm256_sub_epi32(v_cnt, _mm256_cmpgt_epi32(v_thresh, sum));
+                        }
+                        const __m128i c4 = _mm_add_epi32(_mm256_castsi256_si128(v_cnt), _mm256_extracti128_si256(v_cnt, 1));
+                        const __m128i c2 = _mm_add_epi32(c4, _mm_srli_si128(c4, 8));
+                        const __m128i c1 = _mm_add_epi32(c2, _mm_srli_si128(c2, 4));
+                        local_skip = static_cast<uint32_t>(_mm_cvtsi128_si32(c1));
+#else
                         for (size_t u = 0; u < k; ++u) {
                             local_skip += (la_row[u] + lb_row[u] < thresh) ? 1u : 0u;
                         }
+#endif
                         skippable += local_skip;
                     } else {
                         for (size_t u = 0; u < k; ++u) {

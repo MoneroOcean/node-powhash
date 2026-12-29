@@ -1255,7 +1255,48 @@ inline GFloat windowed_dot32_fp8(const uint8_t* a_sig, const int8_t* a_exp, cons
     constexpr int PROD_SHIFT = IS_NEG_SHIFT ? (17 - static_cast<int>(DIFF)) : (17 + static_cast<int>(DIFF));
     const bool has_carry = WITH_CARRY && carry && carry->significand != 0;
 
-#if defined(__AVX2__)
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512DQ__) && defined(__AVX512VL__)
+    const __m256i va_exp = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a_exp));
+    const __m256i vb_exp = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b_exp));
+    const __m256i vp_exp = _mm256_add_epi8(va_exp, vb_exp);
+
+    __m128i m16 = _mm_max_epi8(_mm256_castsi256_si128(vp_exp), _mm256_extracti128_si256(vp_exp, 1));
+    m16 = _mm_max_epi8(m16, _mm_srli_si128(m16, 8));
+    m16 = _mm_max_epi8(m16, _mm_srli_si128(m16, 4));
+    m16 = _mm_max_epi8(m16, _mm_srli_si128(m16, 2));
+    m16 = _mm_max_epi8(m16, _mm_srli_si128(m16, 1));
+    const int32_t max_prod_exp = static_cast<int8_t>(_mm_cvtsi128_si32(m16));
+    if (max_prod_exp < -12) {
+        if (!has_carry) return {false, FP8_PRODUCT_ZERO_EXP, 0};
+        const uint32_t c_shifted = IS_NEG_SHIFT ? (carry->significand >> DIFF) : (carry->significand << DIFF);
+        const int64_t acc = carry->sign ? -static_cast<int64_t>(c_shifted) : static_cast<int64_t>(c_shifted);
+        return normalize_windowed_acc(acc, carry->exponent, SIG_WIDTH);
+    }
+
+    const int32_t max_exp = has_carry ? std::max(carry->exponent, max_prod_exp) : max_prod_exp;
+    const __m256i v_sh8 = _mm256_sub_epi8(_mm256_set1_epi8(static_cast<int8_t>(max_exp)), vp_exp);
+    const __m256i va_sgn = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a_sgn));
+    const __m256i vb_sgn = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b_sgn));
+    const uint32_t smask = static_cast<uint32_t>(_mm256_movemask_epi8(_mm256_sign_epi8(va_sgn, vb_sgn)));
+    const __m512i va_sig16 = _mm512_cvtepu8_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(a_sig)));
+    const __m512i vb_sig16 = _mm512_cvtepu8_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(b_sig)));
+    const __m512i prod16 = _mm512_mullo_epi16(va_sig16, vb_sig16);
+    const __m512i zero512 = _mm512_setzero_si512();
+
+    const __m512i p0 = _mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm512_castsi512_si256(prod16)), PROD_SHIFT);
+    const __m512i al0 = _mm512_srlv_epi32(p0, _mm512_cvtepu8_epi32(_mm256_castsi256_si128(v_sh8)));
+    const __m512i s0 = _mm512_mask_sub_epi32(al0, static_cast<__mmask16>(smask), zero512, al0);
+
+    const __m512i p1 = _mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm512_extracti64x4_epi64(prod16, 1)), PROD_SHIFT);
+    const __m512i al1 = _mm512_srlv_epi32(p1, _mm512_cvtepu8_epi32(_mm256_extracti128_si256(v_sh8, 1)));
+    const __m512i s1 = _mm512_mask_sub_epi32(al1, static_cast<__mmask16>(smask >> 16), zero512, al1);
+
+    const __m512i acc16 = _mm512_add_epi32(s0, s1);
+    const __m256i s8 = _mm256_add_epi32(_mm512_castsi512_si256(acc16), _mm512_extracti64x4_epi64(acc16, 1));
+    const __m128i s4 = _mm_add_epi32(_mm256_castsi256_si128(s8), _mm256_extracti128_si256(s8, 1));
+    const __m128i s2 = _mm_add_epi32(s4, _mm_srli_si128(s4, 8));
+    int64_t acc = static_cast<int64_t>(_mm_cvtsi128_si32(s2)) + static_cast<int64_t>(_mm_extract_epi32(s2, 1));
+#elif defined(__AVX2__)
     const __m256i va_exp = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a_exp));
     const __m256i vb_exp = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b_exp));
     const __m256i vp_exp = _mm256_add_epi8(va_exp, vb_exp);
@@ -1431,6 +1472,76 @@ inline float acc_to_f32_noise(int64_t acc, int32_t max_exp) {
     return u2f(sign_bit | (static_cast<uint32_t>(exp + 127) << 23) | (sig & 0x7fffffu));
 }
 
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512DQ__) && defined(__AVX512VL__)
+template <uint16_t SIG_WIDTH>
+inline void noise_matmul_4rows_avx512(
+    const uint8_t* es0, const int8_t* ee0, const int8_t* eg0,
+    const uint8_t* es1, const int8_t* ee1, const int8_t* eg1,
+    const uint8_t* es2, const int8_t* ee2, const int8_t* eg2,
+    const uint8_t* es3, const int8_t* ee3, const int8_t* eg3,
+    const DecodedFp8& df, size_t k,
+    float* r0, float* r1, float* r2, float* r3) {
+    constexpr int PROD_SHIFT = SIG_WIDTH < 24 ? (17 - static_cast<int>(24 - SIG_WIDTH))
+                                              : (17 + static_cast<int>(SIG_WIDTH - 24));
+    // AVX-512 provides 32 ZMM registers, so all 4 E rows stay live in registers
+    // across the entire k loop with zero spills while F is decoded once per j.
+    const __m512i e0_s16 = _mm512_cvtepu8_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(es0)));
+    const __m512i e1_s16 = _mm512_cvtepu8_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(es1)));
+    const __m512i e2_s16 = _mm512_cvtepu8_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(es2)));
+    const __m512i e3_s16 = _mm512_cvtepu8_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(es3)));
+    const __m256i ve0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ee0));
+    const __m256i ve1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ee1));
+    const __m256i ve2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ee2));
+    const __m256i ve3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ee3));
+    const __m256i vg0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(eg0));
+    const __m256i vg1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(eg1));
+    const __m256i vg2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(eg2));
+    const __m256i vg3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(eg3));
+    const __m512i zero512 = _mm512_setzero_si512();
+
+    auto dot_one = [&](__m512i e_s16, __m256i ve, __m256i vg,
+                       __m512i f_s16, __m256i vf_e, __m256i vf_g) -> float {
+        const __m256i vp_e = _mm256_add_epi8(ve, vf_e);
+        __m128i m16 = _mm_max_epi8(_mm256_castsi256_si128(vp_e), _mm256_extracti128_si256(vp_e, 1));
+        m16 = _mm_max_epi8(m16, _mm_srli_si128(m16, 8));
+        m16 = _mm_max_epi8(m16, _mm_srli_si128(m16, 4));
+        m16 = _mm_max_epi8(m16, _mm_srli_si128(m16, 2));
+        m16 = _mm_max_epi8(m16, _mm_srli_si128(m16, 1));
+        const int32_t max_exp = static_cast<int8_t>(_mm_cvtsi128_si32(m16));
+        if (max_exp < -12) return 0.0f;
+
+        const __m256i v_sh8 = _mm256_sub_epi8(_mm256_set1_epi8(static_cast<int8_t>(max_exp)), vp_e);
+        const uint32_t smask = static_cast<uint32_t>(_mm256_movemask_epi8(_mm256_sign_epi8(vg, vf_g)));
+        const __m512i prod16 = _mm512_mullo_epi16(e_s16, f_s16);
+
+        const __m512i p0 = _mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm512_castsi512_si256(prod16)), PROD_SHIFT);
+        const __m512i al0 = _mm512_srlv_epi32(p0, _mm512_cvtepu8_epi32(_mm256_castsi256_si128(v_sh8)));
+        const __m512i s0 = _mm512_mask_sub_epi32(al0, static_cast<__mmask16>(smask), zero512, al0);
+
+        const __m512i p1 = _mm512_slli_epi32(_mm512_cvtepu16_epi32(_mm512_extracti64x4_epi64(prod16, 1)), PROD_SHIFT);
+        const __m512i al1 = _mm512_srlv_epi32(p1, _mm512_cvtepu8_epi32(_mm256_extracti128_si256(v_sh8, 1)));
+        const __m512i s1 = _mm512_mask_sub_epi32(al1, static_cast<__mmask16>(smask >> 16), zero512, al1);
+
+        const __m512i acc16 = _mm512_add_epi32(s0, s1);
+        const __m256i s8 = _mm256_add_epi32(_mm512_castsi512_si256(acc16), _mm512_extracti64x4_epi64(acc16, 1));
+        const __m128i s4 = _mm_add_epi32(_mm256_castsi256_si128(s8), _mm256_extracti128_si256(s8, 1));
+        const __m128i s2 = _mm_add_epi32(s4, _mm_srli_si128(s4, 8));
+        const int64_t acc = static_cast<int64_t>(_mm_cvtsi128_si32(s2)) + static_cast<int64_t>(_mm_extract_epi32(s2, 1));
+        return acc_to_f32_noise<SIG_WIDTH>(acc, max_exp);
+    };
+
+    for (size_t j = 0; j < k; ++j) {
+        const size_t fo = j * V4_RANK;
+        const __m512i f_s16 = _mm512_cvtepu8_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(df.sig.data() + fo)));
+        const __m256i vf_e = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(df.exp.data() + fo));
+        const __m256i vf_g = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(df.sgn.data() + fo));
+        r0[j] = dot_one(e0_s16, ve0, vg0, f_s16, vf_e, vf_g);
+        r1[j] = dot_one(e1_s16, ve1, vg1, f_s16, vf_e, vf_g);
+        r2[j] = dot_one(e2_s16, ve2, vg2, f_s16, vf_e, vf_g);
+        r3[j] = dot_one(e3_s16, ve3, vg3, f_s16, vf_e, vf_g);
+    }
+}
+#else
 template <uint16_t SIG_WIDTH>
 inline void noise_matmul_4rows_avx2(
     const uint8_t* es0, const int8_t* ee0, const int8_t* eg0,
@@ -1503,6 +1614,7 @@ inline void noise_matmul_4rows_avx2(
     }
 }
 #endif
+#endif
 
 bool noise_matmul_fp8(Device device, const uint8_t* e, const uint8_t* f,
                       size_t num_rows, size_t k, std::vector<float>* out) {
@@ -1513,7 +1625,27 @@ bool noise_matmul_fp8(Device device, const uint8_t* e, const uint8_t* f,
     // Process 4 rows of E per pass over F so each 32-byte F slice stays hot in L1
     // and is unpacked once across all 4 rows.
     size_t i = 0;
-#if defined(__AVX2__)
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512DQ__) && defined(__AVX512VL__)
+    if (device == Device::B200) {
+        for (; i + 4 <= num_rows; i += 4) {
+            noise_matmul_4rows_avx512<B200_FP8_WIDTH>(
+                de.sig.data() + (i + 0) * V4_RANK, de.exp.data() + (i + 0) * V4_RANK, de.sgn.data() + (i + 0) * V4_RANK,
+                de.sig.data() + (i + 1) * V4_RANK, de.exp.data() + (i + 1) * V4_RANK, de.sgn.data() + (i + 1) * V4_RANK,
+                de.sig.data() + (i + 2) * V4_RANK, de.exp.data() + (i + 2) * V4_RANK, de.sgn.data() + (i + 2) * V4_RANK,
+                de.sig.data() + (i + 3) * V4_RANK, de.exp.data() + (i + 3) * V4_RANK, de.sgn.data() + (i + 3) * V4_RANK,
+                df, k, dst + (i + 0) * k, dst + (i + 1) * k, dst + (i + 2) * k, dst + (i + 3) * k);
+        }
+    } else {
+        for (; i + 4 <= num_rows; i += 4) {
+            noise_matmul_4rows_avx512<H100_FP8_WIDTH>(
+                de.sig.data() + (i + 0) * V4_RANK, de.exp.data() + (i + 0) * V4_RANK, de.sgn.data() + (i + 0) * V4_RANK,
+                de.sig.data() + (i + 1) * V4_RANK, de.exp.data() + (i + 1) * V4_RANK, de.sgn.data() + (i + 1) * V4_RANK,
+                de.sig.data() + (i + 2) * V4_RANK, de.exp.data() + (i + 2) * V4_RANK, de.sgn.data() + (i + 2) * V4_RANK,
+                de.sig.data() + (i + 3) * V4_RANK, de.exp.data() + (i + 3) * V4_RANK, de.sgn.data() + (i + 3) * V4_RANK,
+                df, k, dst + (i + 0) * k, dst + (i + 1) * k, dst + (i + 2) * k, dst + (i + 3) * k);
+        }
+    }
+#elif defined(__AVX2__)
     if (device == Device::B200) {
         for (; i + 4 <= num_rows; i += 4) {
             noise_matmul_4rows_avx2<B200_FP8_WIDTH>(

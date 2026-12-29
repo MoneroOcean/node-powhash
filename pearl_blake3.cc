@@ -378,6 +378,94 @@ void compress_noise_x8_avx2(__m256i m0, __m256i m1, const std::array<uint32_t, 8
     }
 }
 
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512DQ__) && defined(__AVX512VL__)
+inline void g_avx512_0(__m512i* s, size_t a, size_t b, size_t c, size_t d) {
+    s[a] = _mm512_add_epi32(s[a], s[b]);
+    s[d] = _mm512_ror_epi32(_mm512_xor_si512(s[d], s[a]), 16);
+    s[c] = _mm512_add_epi32(s[c], s[d]);
+    s[b] = _mm512_ror_epi32(_mm512_xor_si512(s[b], s[c]), 12);
+    s[a] = _mm512_add_epi32(s[a], s[b]);
+    s[d] = _mm512_ror_epi32(_mm512_xor_si512(s[d], s[a]), 8);
+    s[c] = _mm512_add_epi32(s[c], s[d]);
+    s[b] = _mm512_ror_epi32(_mm512_xor_si512(s[b], s[c]), 7);
+}
+
+inline void g_avx512_x(__m512i* s, size_t a, size_t b, size_t c, size_t d, __m512i mx) {
+    s[a] = _mm512_add_epi32(_mm512_add_epi32(s[a], s[b]), mx);
+    s[d] = _mm512_ror_epi32(_mm512_xor_si512(s[d], s[a]), 16);
+    s[c] = _mm512_add_epi32(s[c], s[d]);
+    s[b] = _mm512_ror_epi32(_mm512_xor_si512(s[b], s[c]), 12);
+    s[a] = _mm512_add_epi32(s[a], s[b]);
+    s[d] = _mm512_ror_epi32(_mm512_xor_si512(s[d], s[a]), 8);
+    s[c] = _mm512_add_epi32(s[c], s[d]);
+    s[b] = _mm512_ror_epi32(_mm512_xor_si512(s[b], s[c]), 7);
+}
+
+inline void g_avx512_y(__m512i* s, size_t a, size_t b, size_t c, size_t d, __m512i my) {
+    s[a] = _mm512_add_epi32(s[a], s[b]);
+    s[d] = _mm512_ror_epi32(_mm512_xor_si512(s[d], s[a]), 16);
+    s[c] = _mm512_add_epi32(s[c], s[d]);
+    s[b] = _mm512_ror_epi32(_mm512_xor_si512(s[b], s[c]), 12);
+    s[a] = _mm512_add_epi32(_mm512_add_epi32(s[a], s[b]), my);
+    s[d] = _mm512_ror_epi32(_mm512_xor_si512(s[d], s[a]), 8);
+    s[c] = _mm512_add_epi32(s[c], s[d]);
+    s[b] = _mm512_ror_epi32(_mm512_xor_si512(s[b], s[c]), 7);
+}
+
+inline void g_avx512_xy(__m512i* s, size_t a, size_t b, size_t c, size_t d, __m512i mx, __m512i my) {
+    s[a] = _mm512_add_epi32(_mm512_add_epi32(s[a], s[b]), mx);
+    s[d] = _mm512_ror_epi32(_mm512_xor_si512(s[d], s[a]), 16);
+    s[c] = _mm512_add_epi32(s[c], s[d]);
+    s[b] = _mm512_ror_epi32(_mm512_xor_si512(s[b], s[c]), 12);
+    s[a] = _mm512_add_epi32(_mm512_add_epi32(s[a], s[b]), my);
+    s[d] = _mm512_ror_epi32(_mm512_xor_si512(s[d], s[a]), 8);
+    s[c] = _mm512_add_epi32(s[c], s[d]);
+    s[b] = _mm512_ror_epi32(_mm512_xor_si512(s[b], s[c]), 7);
+}
+
+void compress_noise_x16_avx512(__m512i m0, __m512i m1, const std::array<uint32_t, 8>& cv_key, Hash* out) {
+    __m512i s[16];
+    for (size_t i = 0; i < 8; ++i) s[i] = _mm512_set1_epi32(static_cast<int32_t>(cv_key[i]));
+    for (size_t i = 0; i < 4; ++i) s[8 + i] = _mm512_set1_epi32(static_cast<int32_t>(IV[i]));
+    s[12] = _mm512_setzero_si512();
+    s[13] = _mm512_setzero_si512();
+    s[14] = _mm512_set1_epi32(static_cast<int32_t>(BLOCK_LEN));
+    s[15] = _mm512_set1_epi32(static_cast<int32_t>(KEYED_HASH | CHUNK_START | CHUNK_END | ROOT));
+
+    // Round 0: m[0] at pos 0, m[1] at pos 1
+    g_avx512_xy(s, 0, 4, 8, 12, m0, m1); g_avx512_0(s, 1, 5, 9, 13); g_avx512_0(s, 2, 6, 10, 14); g_avx512_0(s, 3, 7, 11, 15);
+    g_avx512_0(s, 0, 5, 10, 15); g_avx512_0(s, 1, 6, 11, 12); g_avx512_0(s, 2, 7, 8, 13); g_avx512_0(s, 3, 4, 9, 14);
+    // Round 1: m[0] at pos 5, m[1] at pos 8
+    g_avx512_0(s, 0, 4, 8, 12); g_avx512_0(s, 1, 5, 9, 13); g_avx512_y(s, 2, 6, 10, 14, m0); g_avx512_0(s, 3, 7, 11, 15);
+    g_avx512_x(s, 0, 5, 10, 15, m1); g_avx512_0(s, 1, 6, 11, 12); g_avx512_0(s, 2, 7, 8, 13); g_avx512_0(s, 3, 4, 9, 14);
+    // Round 2: m[0] at pos 11, m[1] at pos 15
+    g_avx512_0(s, 0, 4, 8, 12); g_avx512_0(s, 1, 5, 9, 13); g_avx512_0(s, 2, 6, 10, 14); g_avx512_0(s, 3, 7, 11, 15);
+    g_avx512_0(s, 0, 5, 10, 15); g_avx512_y(s, 1, 6, 11, 12, m0); g_avx512_0(s, 2, 7, 8, 13); g_avx512_y(s, 3, 4, 9, 14, m1);
+    // Round 3: m[0] at pos 9, m[1] at pos 14
+    g_avx512_0(s, 0, 4, 8, 12); g_avx512_0(s, 1, 5, 9, 13); g_avx512_0(s, 2, 6, 10, 14); g_avx512_0(s, 3, 7, 11, 15);
+    g_avx512_y(s, 0, 5, 10, 15, m0); g_avx512_0(s, 1, 6, 11, 12); g_avx512_0(s, 2, 7, 8, 13); g_avx512_x(s, 3, 4, 9, 14, m1);
+    // Round 4: m[0] at pos 12, m[1] at pos 13
+    g_avx512_0(s, 0, 4, 8, 12); g_avx512_0(s, 1, 5, 9, 13); g_avx512_0(s, 2, 6, 10, 14); g_avx512_0(s, 3, 7, 11, 15);
+    g_avx512_0(s, 0, 5, 10, 15); g_avx512_0(s, 1, 6, 11, 12); g_avx512_xy(s, 2, 7, 8, 13, m0, m1); g_avx512_0(s, 3, 4, 9, 14);
+    // Round 5: m[1] at pos 7, m[0] at pos 10
+    g_avx512_0(s, 0, 4, 8, 12); g_avx512_0(s, 1, 5, 9, 13); g_avx512_0(s, 2, 6, 10, 14); g_avx512_y(s, 3, 7, 11, 15, m1);
+    g_avx512_0(s, 0, 5, 10, 15); g_avx512_x(s, 1, 6, 11, 12, m0); g_avx512_0(s, 2, 7, 8, 13); g_avx512_0(s, 3, 4, 9, 14);
+    // Round 6: m[0] at pos 3, m[1] at pos 4
+    g_avx512_0(s, 0, 4, 8, 12); g_avx512_y(s, 1, 5, 9, 13, m0); g_avx512_x(s, 2, 6, 10, 14, m1); g_avx512_0(s, 3, 7, 11, 15);
+    g_avx512_0(s, 0, 5, 10, 15); g_avx512_0(s, 1, 6, 11, 12); g_avx512_0(s, 2, 7, 8, 13); g_avx512_0(s, 3, 4, 9, 14);
+
+    alignas(64) uint32_t o_buf[8][16];
+    for (size_t i = 0; i < 8; ++i) {
+        _mm512_store_si512(reinterpret_cast<__m512i*>(o_buf[i]), _mm512_xor_si512(s[i], s[i + 8]));
+    }
+    for (size_t lane = 0; lane < 16; ++lane) {
+        for (size_t w = 0; w < 8; ++w) {
+            store32(out[lane].data() + w * 4, o_buf[w][lane]);
+        }
+    }
+}
+#endif
+
 } // namespace
 #endif
 
@@ -398,6 +486,22 @@ void keyed_hash_noise_batch(uint8_t side, uint8_t factor, const uint32_t* lines,
                             size_t count, const Hash& key, Hash* out) {
     const auto cv_key = key_words(key);
     size_t i = 0;
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512DQ__) && defined(__AVX512VL__)
+    const uint32_t prefix512 = static_cast<uint32_t>(side) | (static_cast<uint32_t>(factor) << 8);
+    const __m512i v_prefix512 = _mm512_set1_epi32(static_cast<int32_t>(prefix512));
+    const __m512i v_iota16 = _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+    for (; i + 16 <= count; i += 16) {
+        __m512i v_lines;
+        if (lines) {
+            v_lines = _mm512_loadu_si512(reinterpret_cast<const __m512i*>(lines + i));
+        } else {
+            v_lines = _mm512_add_epi32(_mm512_set1_epi32(static_cast<int32_t>(i)), v_iota16);
+        }
+        const __m512i m0 = _mm512_or_si512(v_prefix512, _mm512_slli_epi32(v_lines, 16));
+        const __m512i m1 = _mm512_srli_epi32(v_lines, 16);
+        compress_noise_x16_avx512(m0, m1, cv_key, out + i);
+    }
+#endif
 #if defined(__AVX2__)
     const uint32_t prefix = static_cast<uint32_t>(side) | (static_cast<uint32_t>(factor) << 8);
     const __m256i v_prefix = _mm256_set1_epi32(static_cast<int32_t>(prefix));

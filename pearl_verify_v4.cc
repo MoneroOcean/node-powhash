@@ -1041,7 +1041,7 @@ const Fp8DecodeTables& fp8_decode_tables() {
             // another entry stays in [-128..-56] without overflowing int8_t.
             out.exp[b] = sig == 0 ? static_cast<int8_t>(-64)
                                   : static_cast<int8_t>((exp_field ? exp_field : 1) - 7);
-            out.sgn[b] = (u & 0x80u) ? static_cast<int8_t>(-1) : static_cast<int8_t>(0);
+            out.sgn[b] = (u & 0x80u) ? static_cast<int8_t>(-1) : static_cast<int8_t>(1);
             out.abs_f32[b] = fp8_to_f32(static_cast<uint8_t>(u & 0x7fu));
         }
         out.prod_log2_minus6[0] = -64;
@@ -1065,7 +1065,32 @@ DecodedFp8 decode_fp8_array(const uint8_t* data, size_t len) {
     d.sig.resize(len);
     d.exp.resize(len);
     d.sgn.resize(len);
-    for (size_t i = 0; i < len; ++i) {
+    size_t i = 0;
+#if defined(__AVX2__)
+    const __m256i v_zero = _mm256_setzero_si256();
+    const __m256i v_7f = _mm256_set1_epi8(0x7f);
+    const __m256i v_0f = _mm256_set1_epi8(0x0f);
+    const __m256i v_07 = _mm256_set1_epi8(0x07);
+    const __m256i v_08 = _mm256_set1_epi8(0x08);
+    const __m256i v_one = _mm256_set1_epi8(1);
+    const __m256i v_seven = _mm256_set1_epi8(7);
+    const __m256i v_neg64 = _mm256_set1_epi8(-64);
+    for (; i + 32 <= len; i += 32) {
+        const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(data + i));
+        const __m256i sgn = _mm256_or_si256(_mm256_cmpgt_epi8(v_zero, v), v_one);
+        const __m256i mag = _mm256_and_si256(v, v_7f);
+        const __m256i exp_field = _mm256_and_si256(_mm256_srli_epi16(mag, 3), v_0f);
+        const __m256i is_norm = _mm256_cmpgt_epi8(exp_field, v_zero);
+        const __m256i sig = _mm256_or_si256(_mm256_and_si256(mag, v_07), _mm256_and_si256(is_norm, v_08));
+        const __m256i is_zero = _mm256_cmpeq_epi8(mag, v_zero);
+        const __m256i exp_nz = _mm256_sub_epi8(_mm256_max_epi8(exp_field, v_one), v_seven);
+        const __m256i exp = _mm256_blendv_epi8(exp_nz, v_neg64, is_zero);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(d.sig.data() + i), sig);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(d.exp.data() + i), exp);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(d.sgn.data() + i), sgn);
+    }
+#endif
+    for (; i < len; ++i) {
         const uint8_t b = data[i];
         d.sig[i] = lut.sig[b];
         d.exp[i] = lut.exp[b];
@@ -1252,13 +1277,16 @@ inline GFloat windowed_dot32_fp8(const uint8_t* a_sig, const int8_t* a_exp, cons
     }
 
     const int32_t max_exp = has_carry ? std::max(carry->exponent, max_prod_exp) : max_prod_exp;
-    const __m256i v_max = _mm256_set1_epi32(max_exp);
+    // For any finite carry (exponent <= 127) and nonzero FP8 product (exp in [-18, 16]),
+    // `max_exp - prod_exp` is in [0, 145], so 8-bit modular subtraction produces the
+    // exact unsigned shift in [0, 255]; zero products have `sig_a * sig_b == 0`.
+    const __m256i v_sh8 = _mm256_sub_epi8(_mm256_set1_epi8(static_cast<int8_t>(max_exp)), vp_exp);
 
     const __m256i va_sig = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a_sig));
     const __m256i vb_sig = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b_sig));
     const __m256i va_sgn = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a_sgn));
     const __m256i vb_sgn = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b_sgn));
-    const __m256i vp_sgn = _mm256_xor_si256(va_sgn, vb_sgn);
+    const __m256i vp_sgn = _mm256_sign_epi8(va_sgn, vb_sgn);
 
     // 16-wide u16 multiplies (`sig_a * sig_b <= 225`) instead of 4x 32-bit multiplies.
     const __m256i prod16_lo = _mm256_mullo_epi16(
@@ -1269,34 +1297,30 @@ inline GFloat windowed_dot32_fp8(const uint8_t* a_sig, const int8_t* a_exp, cons
         _mm256_cvtepu8_epi16(_mm256_extracti128_si256(vb_sig, 1)));
 
     // Sum 4 chunks into a single int32 vector: max per-lane magnitude is
-    // 4 * (225 << 19) = 471,859,200 < 2^29, so signed int32 never overflows.
-    auto accum_8 = [&](const __m128i p16, const __m128i pe8, const __m128i ps8, __m256i& acc32) {
+    // 4 * (225 << 19) = 471,859,200 < 2^29, and even 16 terms stay below INT32_MAX.
+    auto accum_8 = [&](const __m128i p16, const __m128i sh8, const __m128i ps8, __m256i& acc32) {
         const __m256i prod = _mm256_slli_epi32(_mm256_cvtepu16_epi32(p16), PROD_SHIFT);
-        const __m256i sh = _mm256_sub_epi32(v_max, _mm256_cvtepi8_epi32(pe8));
+        const __m256i sh = _mm256_cvtepu8_epi32(sh8);
         const __m256i aligned = _mm256_srlv_epi32(prod, sh);
-        const __m256i sgn32 = _mm256_cvtepi8_epi32(ps8);
-        const __m256i signed_v = _mm256_sub_epi32(_mm256_xor_si256(aligned, sgn32), sgn32);
+        const __m256i signed_v = _mm256_sign_epi32(aligned, _mm256_cvtepi8_epi32(ps8));
         acc32 = _mm256_add_epi32(acc32, signed_v);
     };
 
-    const __m128i pe_lo = _mm256_castsi256_si128(vp_exp);
-    const __m128i pe_hi = _mm256_extracti128_si256(vp_exp, 1);
+    const __m128i sh_lo = _mm256_castsi256_si128(v_sh8);
+    const __m128i sh_hi = _mm256_extracti128_si256(v_sh8, 1);
     const __m128i ps_lo = _mm256_castsi256_si128(vp_sgn);
     const __m128i ps_hi = _mm256_extracti128_si256(vp_sgn, 1);
 
     __m256i acc32 = _mm256_setzero_si256();
-    accum_8(_mm256_castsi256_si128(prod16_lo), pe_lo, ps_lo, acc32);
-    accum_8(_mm256_extracti128_si256(prod16_lo, 1), _mm_srli_si128(pe_lo, 8), _mm_srli_si128(ps_lo, 8), acc32);
-    accum_8(_mm256_castsi256_si128(prod16_hi), pe_hi, ps_hi, acc32);
-    accum_8(_mm256_extracti128_si256(prod16_hi, 1), _mm_srli_si128(pe_hi, 8), _mm_srli_si128(ps_hi, 8), acc32);
+    accum_8(_mm256_castsi256_si128(prod16_lo), sh_lo, ps_lo, acc32);
+    accum_8(_mm256_extracti128_si256(prod16_lo, 1), _mm_srli_si128(sh_lo, 8), _mm_srli_si128(ps_lo, 8), acc32);
+    accum_8(_mm256_castsi256_si128(prod16_hi), sh_hi, ps_hi, acc32);
+    accum_8(_mm256_extracti128_si256(prod16_hi, 1), _mm_srli_si128(sh_hi, 8), _mm_srli_si128(ps_hi, 8), acc32);
 
-    const __m256i sum4 = _mm256_add_epi64(
-        _mm256_cvtepi32_epi64(_mm256_castsi256_si128(acc32)),
-        _mm256_cvtepi32_epi64(_mm256_extracti128_si256(acc32, 1)));
-    const __m128i sum2 = _mm_add_epi64(_mm256_castsi256_si128(sum4), _mm256_extracti128_si256(sum4, 1));
-    alignas(16) int64_t lanes2[2];
-    _mm_store_si128(reinterpret_cast<__m128i*>(lanes2), sum2);
-    int64_t acc = lanes2[0] + lanes2[1];
+    // 16 * (225 << 19) = 1,887,436,800 < INT32_MAX, so only the final 2 lanes need int64.
+    const __m128i s4 = _mm_add_epi32(_mm256_castsi256_si128(acc32), _mm256_extracti128_si256(acc32, 1));
+    const __m128i s2 = _mm_add_epi32(s4, _mm_srli_si128(s4, 8));
+    int64_t acc = static_cast<int64_t>(_mm_cvtsi128_si32(s2)) + static_cast<int64_t>(_mm_extract_epi32(s2, 1));
 #else
     int32_t max_prod_exp = -128;
     int8_t p_exp[32];
@@ -1319,7 +1343,7 @@ inline GFloat windowed_dot32_fp8(const uint8_t* a_sig, const int8_t* a_exp, cons
         if (sh >= 32) continue;
         const uint32_t shifted = (static_cast<uint32_t>(a_sig[u]) * static_cast<uint32_t>(b_sig[u])) << PROD_SHIFT;
         const int64_t aligned = static_cast<int64_t>(shifted >> sh);
-        acc += (a_sgn[u] ^ b_sgn[u]) ? -aligned : aligned;
+        acc += (a_sgn[u] != b_sgn[u]) ? -aligned : aligned;
     }
 #endif
 
@@ -1378,50 +1402,139 @@ bool exact_f32_sum_binade(float a, float b, bool* nonzero, int32_t* binade) {
     return true;
 }
 
+#if defined(__AVX2__)
+// Direct int64 accumulator -> finite normal FP32 conversion for carry-free
+// 32-product FP8 noise dot products.  Every nonzero 32-product FP8 sum has
+// magnitude in [2^-43, 2^23], strictly inside normal FP32 range, so no
+// subnormal/overflow path can trigger; bit-identical to
+// `gfloat_to_f32(normalize_windowed_acc(acc, max_exp, SIG_WIDTH))` with `-0`
+// canonicalized to `+0`.
+template <uint16_t SIG_WIDTH>
+inline float acc_to_f32_noise(int64_t acc, int32_t max_exp) {
+    if (acc == 0) return 0.0f;
+    const uint32_t sign_bit = acc < 0 ? 0x80000000u : 0u;
+    uint32_t sig = static_cast<uint32_t>(acc < 0 ? -acc : acc);
+    const int32_t width = 32 - static_cast<int32_t>(clz32(sig));
+    constexpr int32_t WIDTH_I = static_cast<int32_t>(SIG_WIDTH);
+    const int32_t exp = max_exp + width - WIDTH_I;
+    if constexpr (SIG_WIDTH >= 24) {
+        constexpr uint32_t DIFF = SIG_WIDTH - 24;
+        if (width > WIDTH_I) sig >>= static_cast<uint32_t>(width - WIDTH_I);
+        else sig <<= static_cast<uint32_t>(WIDTH_I - width);
+        sig >>= DIFF;
+    } else {
+        constexpr uint32_t DIFF = 24 - SIG_WIDTH;
+        if (width > WIDTH_I) sig >>= static_cast<uint32_t>(width - WIDTH_I);
+        else sig <<= static_cast<uint32_t>(WIDTH_I - width);
+        sig <<= DIFF;
+    }
+    return u2f(sign_bit | (static_cast<uint32_t>(exp + 127) << 23) | (sig & 0x7fffffu));
+}
+
+template <uint16_t SIG_WIDTH>
+inline void noise_matmul_4rows_avx2(
+    const uint8_t* es0, const int8_t* ee0, const int8_t* eg0,
+    const uint8_t* es1, const int8_t* ee1, const int8_t* eg1,
+    const uint8_t* es2, const int8_t* ee2, const int8_t* eg2,
+    const uint8_t* es3, const int8_t* ee3, const int8_t* eg3,
+    const DecodedFp8& df, size_t k,
+    float* r0, float* r1, float* r2, float* r3) {
+    constexpr int PROD_SHIFT = SIG_WIDTH < 24 ? (17 - static_cast<int>(24 - SIG_WIDTH))
+                                              : (17 + static_cast<int>(SIG_WIDTH - 24));
+    // Pre-unpack only the 4 E rows' 16-bit significands into stack L1 (256 B total)
+    // instead of pinning 16 YMM registers across the loop (AVX2 has only 16 YMMs).
+    alignas(32) uint16_t e_sig16[4][32];
+    const uint8_t* es_ptrs[4] = {es0, es1, es2, es3};
+    const int8_t*  ee_ptrs[4] = {ee0, ee1, ee2, ee3};
+    const int8_t*  eg_ptrs[4] = {eg0, eg1, eg2, eg3};
+    for (int u = 0; u < 4; ++u) {
+        const __m256i vs = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(es_ptrs[u]));
+        _mm256_store_si256(reinterpret_cast<__m256i*>(e_sig16[u]),      _mm256_cvtepu8_epi16(_mm256_castsi256_si128(vs)));
+        _mm256_store_si256(reinterpret_cast<__m256i*>(e_sig16[u] + 16), _mm256_cvtepu8_epi16(_mm256_extracti128_si256(vs, 1)));
+    }
+
+    auto dot_one = [&](int u, __m256i f_lo, __m256i f_hi, __m256i vf_e, __m256i vf_g) -> float {
+        const __m256i vp_exp = _mm256_add_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(ee_ptrs[u])), vf_e);
+        __m128i m16 = _mm_max_epi8(_mm256_castsi256_si128(vp_exp), _mm256_extracti128_si256(vp_exp, 1));
+        m16 = _mm_max_epi8(m16, _mm_srli_si128(m16, 8));
+        m16 = _mm_max_epi8(m16, _mm_srli_si128(m16, 4));
+        m16 = _mm_max_epi8(m16, _mm_srli_si128(m16, 2));
+        m16 = _mm_max_epi8(m16, _mm_srli_si128(m16, 1));
+        const int32_t max_exp = static_cast<int8_t>(_mm_cvtsi128_si32(m16));
+        if (max_exp < -12) return 0.0f;
+
+        const __m256i v_sh8 = _mm256_sub_epi8(_mm256_set1_epi8(static_cast<int8_t>(max_exp)), vp_exp);
+        const __m256i vp_sgn = _mm256_sign_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(eg_ptrs[u])), vf_g);
+        const __m256i p_lo = _mm256_mullo_epi16(_mm256_load_si256(reinterpret_cast<const __m256i*>(e_sig16[u])), f_lo);
+        const __m256i p_hi = _mm256_mullo_epi16(_mm256_load_si256(reinterpret_cast<const __m256i*>(e_sig16[u] + 16)), f_hi);
+
+        const __m128i sh_lo = _mm256_castsi256_si128(v_sh8);
+        const __m128i sh_hi = _mm256_extracti128_si256(v_sh8, 1);
+        const __m128i ps_lo = _mm256_castsi256_si128(vp_sgn);
+        const __m128i ps_hi = _mm256_extracti128_si256(vp_sgn, 1);
+        auto accum = [&](__m128i p16, __m128i sh8, __m128i ps8, __m256i& acc32) {
+            const __m256i prod = _mm256_slli_epi32(_mm256_cvtepu16_epi32(p16), PROD_SHIFT);
+            const __m256i aligned = _mm256_srlv_epi32(prod, _mm256_cvtepu8_epi32(sh8));
+            acc32 = _mm256_add_epi32(acc32, _mm256_sign_epi32(aligned, _mm256_cvtepi8_epi32(ps8)));
+        };
+        __m256i acc32 = _mm256_setzero_si256();
+        accum(_mm256_castsi256_si128(p_lo), sh_lo, ps_lo, acc32);
+        accum(_mm256_extracti128_si256(p_lo, 1), _mm_srli_si128(sh_lo, 8), _mm_srli_si128(ps_lo, 8), acc32);
+        accum(_mm256_castsi256_si128(p_hi), sh_hi, ps_hi, acc32);
+        accum(_mm256_extracti128_si256(p_hi, 1), _mm_srli_si128(sh_hi, 8), _mm_srli_si128(ps_hi, 8), acc32);
+
+        const __m128i s4 = _mm_add_epi32(_mm256_castsi256_si128(acc32), _mm256_extracti128_si256(acc32, 1));
+        const __m128i s2 = _mm_add_epi32(s4, _mm_srli_si128(s4, 8));
+        const int64_t acc = static_cast<int64_t>(_mm_cvtsi128_si32(s2)) + static_cast<int64_t>(_mm_extract_epi32(s2, 1));
+        return acc_to_f32_noise<SIG_WIDTH>(acc, max_exp);
+    };
+
+    for (size_t j = 0; j < k; ++j) {
+        const size_t fo = j * V4_RANK;
+        const __m256i vf_s = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(df.sig.data() + fo));
+        const __m256i vf_e = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(df.exp.data() + fo));
+        const __m256i vf_g = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(df.sgn.data() + fo));
+        const __m256i f_lo = _mm256_cvtepu8_epi16(_mm256_castsi256_si128(vf_s));
+        const __m256i f_hi = _mm256_cvtepu8_epi16(_mm256_extracti128_si256(vf_s, 1));
+        r0[j] = dot_one(0, f_lo, f_hi, vf_e, vf_g);
+        r1[j] = dot_one(1, f_lo, f_hi, vf_e, vf_g);
+        r2[j] = dot_one(2, f_lo, f_hi, vf_e, vf_g);
+        r3[j] = dot_one(3, f_lo, f_hi, vf_e, vf_g);
+    }
+}
+#endif
+
 bool noise_matmul_fp8(Device device, const uint8_t* e, const uint8_t* f,
                       size_t num_rows, size_t k, std::vector<float>* out) {
     const DecodedFp8 de = decode_fp8_array(e, num_rows * V4_RANK);
     const DecodedFp8 df = decode_fp8_array(f, k * V4_RANK);
     out->resize(num_rows * k);
     float* dst = out->data();
-    // Process 4 rows of E per pass over F so each 32-byte F slice stays hot in L1.
+    // Process 4 rows of E per pass over F so each 32-byte F slice stays hot in L1
+    // and is unpacked once across all 4 rows.
+    size_t i = 0;
+#if defined(__AVX2__)
     if (device == Device::B200) {
-        size_t i = 0;
         for (; i + 4 <= num_rows; i += 4) {
-            const uint8_t* es0 = de.sig.data() + (i + 0) * V4_RANK;
-            const int8_t*  ee0 = de.exp.data() + (i + 0) * V4_RANK;
-            const int8_t*  eg0 = de.sgn.data() + (i + 0) * V4_RANK;
-            const uint8_t* es1 = de.sig.data() + (i + 1) * V4_RANK;
-            const int8_t*  ee1 = de.exp.data() + (i + 1) * V4_RANK;
-            const int8_t*  eg1 = de.sgn.data() + (i + 1) * V4_RANK;
-            const uint8_t* es2 = de.sig.data() + (i + 2) * V4_RANK;
-            const int8_t*  ee2 = de.exp.data() + (i + 2) * V4_RANK;
-            const int8_t*  eg2 = de.sgn.data() + (i + 2) * V4_RANK;
-            const uint8_t* es3 = de.sig.data() + (i + 3) * V4_RANK;
-            const int8_t*  ee3 = de.exp.data() + (i + 3) * V4_RANK;
-            const int8_t*  eg3 = de.sgn.data() + (i + 3) * V4_RANK;
-            float* r0 = dst + (i + 0) * k;
-            float* r1 = dst + (i + 1) * k;
-            float* r2 = dst + (i + 2) * k;
-            float* r3 = dst + (i + 3) * k;
-            for (size_t j = 0; j < k; ++j) {
-                const size_t fo = j * V4_RANK;
-                const uint8_t* fs = df.sig.data() + fo;
-                const int8_t*  fe = df.exp.data() + fo;
-                const int8_t*  fg = df.sgn.data() + fo;
-                float v0 = 0.0f, v1 = 0.0f, v2 = 0.0f, v3 = 0.0f;
-                if (!gfloat_to_f32(windowed_dot32_fp8<B200_FP8_WIDTH, false>(es0, ee0, eg0, fs, fe, fg, nullptr), &v0) ||
-                    !gfloat_to_f32(windowed_dot32_fp8<B200_FP8_WIDTH, false>(es1, ee1, eg1, fs, fe, fg, nullptr), &v1) ||
-                    !gfloat_to_f32(windowed_dot32_fp8<B200_FP8_WIDTH, false>(es2, ee2, eg2, fs, fe, fg, nullptr), &v2) ||
-                    !gfloat_to_f32(windowed_dot32_fp8<B200_FP8_WIDTH, false>(es3, ee3, eg3, fs, fe, fg, nullptr), &v3)) {
-                    return false;
-                }
-                r0[j] = v0 == 0.0f ? 0.0f : v0;
-                r1[j] = v1 == 0.0f ? 0.0f : v1;
-                r2[j] = v2 == 0.0f ? 0.0f : v2;
-                r3[j] = v3 == 0.0f ? 0.0f : v3;
-            }
+            noise_matmul_4rows_avx2<B200_FP8_WIDTH>(
+                de.sig.data() + (i + 0) * V4_RANK, de.exp.data() + (i + 0) * V4_RANK, de.sgn.data() + (i + 0) * V4_RANK,
+                de.sig.data() + (i + 1) * V4_RANK, de.exp.data() + (i + 1) * V4_RANK, de.sgn.data() + (i + 1) * V4_RANK,
+                de.sig.data() + (i + 2) * V4_RANK, de.exp.data() + (i + 2) * V4_RANK, de.sgn.data() + (i + 2) * V4_RANK,
+                de.sig.data() + (i + 3) * V4_RANK, de.exp.data() + (i + 3) * V4_RANK, de.sgn.data() + (i + 3) * V4_RANK,
+                df, k, dst + (i + 0) * k, dst + (i + 1) * k, dst + (i + 2) * k, dst + (i + 3) * k);
         }
+    } else {
+        for (; i + 4 <= num_rows; i += 4) {
+            noise_matmul_4rows_avx2<H100_FP8_WIDTH>(
+                de.sig.data() + (i + 0) * V4_RANK, de.exp.data() + (i + 0) * V4_RANK, de.sgn.data() + (i + 0) * V4_RANK,
+                de.sig.data() + (i + 1) * V4_RANK, de.exp.data() + (i + 1) * V4_RANK, de.sgn.data() + (i + 1) * V4_RANK,
+                de.sig.data() + (i + 2) * V4_RANK, de.exp.data() + (i + 2) * V4_RANK, de.sgn.data() + (i + 2) * V4_RANK,
+                de.sig.data() + (i + 3) * V4_RANK, de.exp.data() + (i + 3) * V4_RANK, de.sgn.data() + (i + 3) * V4_RANK,
+                df, k, dst + (i + 0) * k, dst + (i + 1) * k, dst + (i + 2) * k, dst + (i + 3) * k);
+        }
+    }
+#endif
+    if (device == Device::B200) {
         for (; i < num_rows; ++i) {
             const size_t eo = i * V4_RANK;
             const uint8_t* e_sig = de.sig.data() + eo;
@@ -1439,7 +1552,7 @@ bool noise_matmul_fp8(Device device, const uint8_t* e, const uint8_t* f,
             }
         }
     } else {
-        for (size_t i = 0; i < num_rows; ++i) {
+        for (; i < num_rows; ++i) {
             const size_t eo = i * V4_RANK;
             const uint8_t* e_sig = de.sig.data() + eo;
             const int8_t* e_exp = de.exp.data() + eo;
@@ -1766,18 +1879,30 @@ inline uint64_t sig_width_u64(uint64_t sp) {
     return sp == 0 ? 0 : static_cast<uint64_t>(64 - clz64(sp));
 }
 
+// 256-byte guess table over normalized `[32768, 65535]`: consecutive entries of
+// `LOG_BOUNDS` are spaced by at least 356 > 128, so each 128-wide bucket spans
+// at most one boundary and `idx` needs only a single conditional increment.
+inline const std::array<uint8_t, 256>& log2_guess_table() {
+    static const std::array<uint8_t, 256> t = [] {
+        std::array<uint8_t, 256> out{};
+        for (size_t b = 0; b < 256; ++b) {
+            const uint64_t val = 32768ull + (b << 7);
+            size_t idx = 0;
+            while (idx + 1 < 64 && LOG_BOUNDS[idx + 1] <= val) ++idx;
+            out[b] = static_cast<uint8_t>(idx);
+        }
+        return out;
+    }();
+    return t;
+}
+
 inline uint64_t log2_fixed(uint64_t n) {
     if (n == 0) return 0;
     const uint64_t w = sig_width_u64(n) - 1;
     const uint64_t normalized = n << (15 - w);
-    // Branchless 6-step upper_bound over 64-entry LOG_BOUNDS.
-    size_t idx = 0;
-    if (LOG_BOUNDS[idx + 32] <= normalized) idx += 32;
-    if (LOG_BOUNDS[idx + 16] <= normalized) idx += 16;
-    if (LOG_BOUNDS[idx + 8] <= normalized) idx += 8;
-    if (LOG_BOUNDS[idx + 4] <= normalized) idx += 4;
-    if (LOG_BOUNDS[idx + 2] <= normalized) idx += 2;
-    if (LOG_BOUNDS[idx + 1] <= normalized) idx += 1;
+    const auto& guess = log2_guess_table();
+    size_t idx = guess[(normalized - 32768ull) >> 7];
+    idx += (idx + 1 < 64 && LOG_BOUNDS[idx + 1] <= normalized) ? 1u : 0u;
     return 64 * w + static_cast<uint64_t>(idx);
 }
 
@@ -1811,12 +1936,24 @@ struct RowLambdaCtx {
     }
 
     inline uint32_t eval(uint16_t x) const {
-        uint64_t xe = 0, xm = 0;
-        bf16_e_star_m(x, &xe, &xm);
-        if (xm == 0) return static_cast<uint32_t>(lambda_noise);
-        const uint64_t prod = am * xm;
-        const uint64_t w = sig_width_u64(prod);
-        const uint64_t x_norm = prod << (16 - w);
+        const uint32_t exp_raw = (x >> 7) & 0xffu;
+        uint64_t xe, x_norm, w;
+        if (__builtin_expect(exp_raw != 0, 1)) {
+            // Fast path for normal BF16: `am` and `xm` are both in [128, 255],
+            // so `prod = am * xm` is in [16384, 65025] and `w` is 15 or 16 (no clz).
+            xe = exp_raw;
+            const uint64_t prod = am * static_cast<uint64_t>(128u | (x & 0x7fu));
+            const uint64_t wide = prod >> 15;
+            w = 15u + wide;
+            x_norm = prod << (1u - wide);
+        } else {
+            const uint64_t xm = x & 0x7fu;
+            if (xm == 0) return static_cast<uint32_t>(lambda_noise);
+            xe = 1;
+            const uint64_t prod = am * xm;
+            w = sig_width_u64(prod);
+            x_norm = prod << (16 - w);
+        }
         const uint64_t x_enc = ae + xe - 1 + w;
         const bool x_dom = x_enc >= sigma_enc;
         const uint64_t gap = x_dom ? (x_enc - sigma_enc) : (sigma_enc - x_enc);
@@ -1927,14 +2064,17 @@ bool evaluate_jackpot_policy(Device device, const BuiltSide& a, const BuiltSide&
                 const int8_t* b_sgn_row = db.sgn.data() + bo;
                 const float* ba_row = b_abs.data() + bo;
                 const uint32_t* lb_row = b_lambda.data() + bo;
-                float carry = 0.0f;
-                float mag = 0.0f;
+                // Maintain the carry directly as a normalized FP32 GFloat across
+                // 32-product groups instead of converting GFloat <-> f32 every block.
+                GFloat carry_gf{false, -133, 0};
+                bool has_carry_mag = false;
+                int32_t max_carry_exp = -200;
 #if defined(__AVX2__)
                 __m256 v_mag = _mm256_setzero_ps();
+#else
+                float mag = 0.0f;
 #endif
                 for (size_t base = 0; base < k; base += MMA_GROUP_PRODUCTS) {
-                    GFloat carry_gf{};
-                    if (!gfloat_from_f32(carry, &carry_gf)) { *error = "non-finite B200 carry"; return false; }
 #if defined(__AVX2__)
                     for (size_t u = 0; u < MMA_GROUP_PRODUCTS; u += 8) {
                         const __m256 p = _mm256_mul_ps(
@@ -1948,31 +2088,36 @@ bool evaluate_jackpot_policy(Device device, const BuiltSide& a, const BuiltSide&
                         if (prod_abs > mag) mag = prod_abs;
                     }
 #endif
-                    const GFloat g = windowed_dot32_fp8<B200_FP8_WIDTH, true>(
+                    carry_gf = windowed_dot32_fp8<B200_FP8_WIDTH, true>(
                         a_sig_row + base, a_exp_row + base, a_sgn_row + base,
                         b_sig_row + base, b_exp_row + base, b_sgn_row + base,
                         &carry_gf);
-                    if (!gfloat_to_f32(g, &carry)) {
-                        *error = "B200 group sum overflow";
-                        return false;
+                    if (carry_gf.significand != 0) {
+                        const int32_t exp_field = carry_gf.exponent + 127 - ((carry_gf.significand & 0x800000u) == 0 ? 1 : 0);
+                        if (exp_field < 0 || exp_field >= 255) {
+                            *error = "B200 group sum overflow";
+                            return false;
+                        }
+                        const int32_t binade = (carry_gf.significand & 0x800000u) != 0
+                            ? carry_gf.exponent
+                            : static_cast<int32_t>(31u - clz32(carry_gf.significand & 0x7fffffu)) - 149;
+                        if (!has_carry_mag || binade > max_carry_exp) {
+                            has_carry_mag = true;
+                            max_carry_exp = binade;
+                        }
                     }
-                    const float c_abs = std::fabs(carry);
-                    if (c_abs > mag) mag = c_abs;
                 }
 #if defined(__AVX2__)
-                {
-                    const __m128 m4 = _mm_max_ps(_mm256_castps256_ps128(v_mag), _mm256_extractf128_ps(v_mag, 1));
-                    const __m128 m2 = _mm_max_ps(m4, _mm_movehl_ps(m4, m4));
-                    const __m128 m1 = _mm_max_ss(m2, _mm_shuffle_ps(m2, m2, 1));
-                    const float prod_mag = _mm_cvtss_f32(m1);
-                    if (prod_mag > mag) mag = prod_mag;
-                }
+                const __m128 m4 = _mm_max_ps(_mm256_castps256_ps128(v_mag), _mm256_extractf128_ps(v_mag, 1));
+                const __m128 m2 = _mm_max_ps(m4, _mm_movehl_ps(m4, m4));
+                const __m128 m1 = _mm_max_ss(m2, _mm_shuffle_ps(m2, m2, 1));
+                const float prod_mag = _mm_cvtss_f32(m1);
+#else
+                const float prod_mag = mag;
 #endif
                 // Singleton re-sum canonicalizes -0 to +0.
-                GFloat final_gf{};
-                if (!gfloat_from_f32(carry, &final_gf)) { *error = "non-finite B200 final carry"; return false; }
                 float final_val = 0.0f;
-                if (!gfloat_to_f32(windowed_group_sum(&final_gf, 1, B200_FP8_WIDTH), &final_val)) {
+                if (!gfloat_to_f32(windowed_group_sum(&carry_gf, 1, B200_FP8_WIDTH), &final_val)) {
                     *error = "B200 final value overflow";
                     return false;
                 }
@@ -1980,7 +2125,11 @@ bool evaluate_jackpot_policy(Device device, const BuiltSide& a, const BuiltSide&
 
                 bool has_mag = false;
                 int32_t mag_exp = 0;
-                if (!finite_f32_binade(mag, &has_mag, &mag_exp)) { *error = "non-finite B200 magnitude"; return false; }
+                if (!finite_f32_binade(prod_mag, &has_mag, &mag_exp)) { *error = "non-finite B200 magnitude"; return false; }
+                if (has_carry_mag && (!has_mag || max_carry_exp > mag_exp)) {
+                    has_mag = true;
+                    mag_exp = max_carry_exp;
+                }
                 const uint64_t e_grid = grid_exponent_from_binades(Device::B200, has_mag, mag_exp, has_mag, mag_exp);
                 if (e_grid != 0) {
                     const uint64_t thresh64 = 128 * e_grid + SKIP_THRESHOLD_OFFSET;

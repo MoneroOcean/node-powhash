@@ -5,6 +5,10 @@
 #include <cstring>
 #include <vector>
 
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
+
 namespace pearl_blake3 {
 namespace {
 
@@ -208,6 +212,110 @@ Hash chunk_cv(const uint8_t* data, size_t length, uint64_t chunk_index, const Ha
 
 Hash parent_cv(const Hash& left, const Hash& right, const Hash& key, bool root) {
     return parent_mode(left, right, key_words(key), KEYED_HASH, root);
+}
+
+#if defined(__AVX2__)
+namespace {
+
+inline __m256i rotr32_16(__m256i x) {
+    const __m256i mask = _mm256_setr_epi8(
+        2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13,
+        2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13);
+    return _mm256_shuffle_epi8(x, mask);
+}
+
+inline __m256i rotr32_8(__m256i x) {
+    const __m256i mask = _mm256_setr_epi8(
+        1, 2, 3, 0, 5, 6, 7, 4, 9, 10, 11, 8, 13, 14, 15, 12,
+        1, 2, 3, 0, 5, 6, 7, 4, 9, 10, 11, 8, 13, 14, 15, 12);
+    return _mm256_shuffle_epi8(x, mask);
+}
+
+inline __m256i rotr32_12(__m256i x) {
+    return _mm256_or_si256(_mm256_srli_epi32(x, 12), _mm256_slli_epi32(x, 20));
+}
+
+inline __m256i rotr32_7(__m256i x) {
+    return _mm256_or_si256(_mm256_srli_epi32(x, 7), _mm256_slli_epi32(x, 25));
+}
+
+inline void g_avx2(__m256i* s, size_t a, size_t b, size_t c, size_t d, __m256i mx, __m256i my) {
+    s[a] = _mm256_add_epi32(_mm256_add_epi32(s[a], s[b]), mx);
+    s[d] = rotr32_16(_mm256_xor_si256(s[d], s[a]));
+    s[c] = _mm256_add_epi32(s[c], s[d]);
+    s[b] = rotr32_12(_mm256_xor_si256(s[b], s[c]));
+    s[a] = _mm256_add_epi32(_mm256_add_epi32(s[a], s[b]), my);
+    s[d] = rotr32_8(_mm256_xor_si256(s[d], s[a]));
+    s[c] = _mm256_add_epi32(s[c], s[d]);
+    s[b] = rotr32_7(_mm256_xor_si256(s[b], s[c]));
+}
+
+constexpr size_t SCHED_AVX2[7][16] = {
+    {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15},
+    {2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8},
+    {3, 4, 10, 12, 13, 2, 7, 14, 6, 5, 9, 0, 11, 15, 8, 1},
+    {10, 7, 12, 9, 14, 3, 13, 15, 4, 0, 11, 2, 5, 8, 1, 6},
+    {12, 13, 9, 11, 15, 10, 14, 8, 7, 2, 5, 3, 0, 1, 6, 4},
+    {9, 14, 11, 5, 8, 12, 15, 1, 13, 3, 0, 10, 2, 6, 4, 7},
+    {11, 15, 5, 0, 1, 9, 8, 6, 14, 10, 2, 12, 3, 4, 7, 13},
+};
+
+void compress_64_x8_avx2(const uint8_t* blocks, const std::array<uint32_t, 8>& cv_key, Hash* out) {
+    alignas(32) uint32_t m_buf[16][8];
+    for (size_t lane = 0; lane < 8; ++lane) {
+        const uint8_t* blk = blocks + lane * BLOCK_LEN;
+        for (size_t w = 0; w < 16; ++w) {
+            m_buf[w][lane] = load32(blk + w * 4);
+        }
+    }
+    __m256i m[16];
+    for (size_t w = 0; w < 16; ++w) m[w] = _mm256_load_si256(reinterpret_cast<const __m256i*>(m_buf[w]));
+
+    __m256i s[16];
+    for (size_t i = 0; i < 8; ++i) s[i] = _mm256_set1_epi32(static_cast<int32_t>(cv_key[i]));
+    for (size_t i = 0; i < 4; ++i) s[8 + i] = _mm256_set1_epi32(static_cast<int32_t>(IV[i]));
+    s[12] = _mm256_setzero_si256();
+    s[13] = _mm256_setzero_si256();
+    s[14] = _mm256_set1_epi32(static_cast<int32_t>(BLOCK_LEN));
+    s[15] = _mm256_set1_epi32(static_cast<int32_t>(KEYED_HASH | CHUNK_START | CHUNK_END | ROOT));
+
+    for (size_t r = 0; r < 7; ++r) {
+        const size_t* sc = SCHED_AVX2[r];
+        g_avx2(s, 0, 4, 8, 12, m[sc[0]], m[sc[1]]);
+        g_avx2(s, 1, 5, 9, 13, m[sc[2]], m[sc[3]]);
+        g_avx2(s, 2, 6, 10, 14, m[sc[4]], m[sc[5]]);
+        g_avx2(s, 3, 7, 11, 15, m[sc[6]], m[sc[7]]);
+        g_avx2(s, 0, 5, 10, 15, m[sc[8]], m[sc[9]]);
+        g_avx2(s, 1, 6, 11, 12, m[sc[10]], m[sc[11]]);
+        g_avx2(s, 2, 7, 8, 13, m[sc[12]], m[sc[13]]);
+        g_avx2(s, 3, 4, 9, 14, m[sc[14]], m[sc[15]]);
+    }
+
+    alignas(32) uint32_t o_buf[8][8];
+    for (size_t i = 0; i < 8; ++i) {
+        _mm256_store_si256(reinterpret_cast<__m256i*>(o_buf[i]), _mm256_xor_si256(s[i], s[i + 8]));
+    }
+    for (size_t lane = 0; lane < 8; ++lane) {
+        for (size_t w = 0; w < 8; ++w) {
+            store32(out[lane].data() + w * 4, o_buf[w][lane]);
+        }
+    }
+}
+
+} // namespace
+#endif
+
+void keyed_hash_64_batch(const uint8_t* blocks, size_t count, const Hash& key, Hash* out) {
+    const auto cv_key = key_words(key);
+    size_t i = 0;
+#if defined(__AVX2__)
+    for (; i + 8 <= count; i += 8) {
+        compress_64_x8_avx2(blocks + i * BLOCK_LEN, cv_key, out + i);
+    }
+#endif
+    for (; i < count; ++i) {
+        out[i] = hash_chunk_mode(blocks + i * BLOCK_LEN, BLOCK_LEN, 0, cv_key, KEYED_HASH, true);
+    }
 }
 
 } // namespace pearl_blake3

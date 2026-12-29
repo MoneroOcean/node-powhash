@@ -9,6 +9,10 @@
 #include <utility>
 #include <vector>
 
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
+
 #if defined(__FAST_MATH__)
 #error "pearl_verify_v4.cc requires IEEE-754 floating-point semantics; build without -ffast-math"
 #endif
@@ -91,6 +95,7 @@ inline float u2f(uint32_t bits) {
     return x;
 }
 
+#if !defined(__FMA__) && !defined(__ARM_FEATURE_FMA)
 inline uint64_t d2u(double x) {
     uint64_t bits = 0;
     std::memcpy(&bits, &x, sizeof(bits));
@@ -102,10 +107,13 @@ inline double u2d(uint64_t bits) {
     std::memcpy(&x, &bits, sizeof(x));
     return x;
 }
+#endif
 
 inline bool is_finite_f32(float x) { return (f2u(x) & 0x7f800000u) != 0x7f800000u; }
 inline bool is_finite_bf16(uint16_t bits) { return (bits & 0x7f80u) != 0x7f80u; }
+#if !defined(__FMA__) && !defined(__ARM_FEATURE_FMA)
 inline bool is_finite_f64(double x) { return (d2u(x) & 0x7ff0000000000000ull) != 0x7ff0000000000000ull; }
+#endif
 
 inline unsigned clz32(uint32_t x) {
     return x == 0 ? 32u : static_cast<unsigned>(__builtin_clz(x));
@@ -807,6 +815,7 @@ inline float next_down_f32(float x) {
     return u2f(x > 0.0f ? bits - 1u : bits + 1u);
 }
 
+#if !defined(__FMA__) && !defined(__ARM_FEATURE_FMA)
 inline double next_up_f64(double x) {
     if (x == 0.0) return u2d(1ull);
     const uint64_t bits = d2u(x);
@@ -818,6 +827,7 @@ inline double next_down_f64(double x) {
     const uint64_t bits = d2u(x);
     return u2d(x > 0.0 ? bits - 1ull : bits + 1ull);
 }
+#endif
 
 inline bool bf16_mul(uint16_t a, uint16_t b, uint16_t* out) {
     return f32_to_bf16(bf16_to_f32(a) * bf16_to_f32(b), out);
@@ -847,6 +857,12 @@ inline bool bf16_fma(uint16_t a, uint16_t b, uint16_t c, uint16_t* out) {
 }
 
 inline bool fp32_fma(float a, float b, float c, float* out) {
+#if defined(__FMA__) || defined(__ARM_FEATURE_FMA)
+    const float rounded = std::fmaf(a, b, c);
+    if (!is_finite_f32(rounded)) return false;
+    *out = rounded;
+    return true;
+#else
     const double a64 = static_cast<double>(a);
     const double b64 = static_cast<double>(b);
     const double c64 = static_cast<double>(c);
@@ -862,9 +878,16 @@ inline bool fp32_fma(float a, float b, float c, float* out) {
     if (!is_finite_f32(rounded)) return false;
     *out = rounded;
     return true;
+#endif
 }
 
-uint64_t floor_sqrt_u64(uint64_t value) {
+inline uint64_t floor_sqrt_u64(uint64_t value) {
+    if (value < (1ull << 52)) {
+        uint64_t r = static_cast<uint64_t>(std::sqrt(static_cast<double>(value)));
+        while ((r + 1ull) * (r + 1ull) <= value) ++r;
+        while (r * r > value) --r;
+        return r;
+    }
     uint64_t root = 0;
     uint64_t bit = 1ull << 62;
     while (bit > value) bit >>= 2;
@@ -996,28 +1019,57 @@ struct GFloat {
     uint32_t significand;
 };
 
-inline GFloat fp8_product(uint8_t a, uint8_t b) {
-    const int exp_a = (a >> 3) & 0x0f;
-    const int exp_b = (b >> 3) & 0x0f;
-    const uint32_t sig_a = (a & 0x07u) | (exp_a ? 0x08u : 0u);
-    const uint32_t sig_b = (b & 0x07u) | (exp_b ? 0x08u : 0u);
-    const uint32_t sig = (sig_a * sig_b) << 17;
-    const bool sign = ((a ^ b) & 0x80u) != 0;
-    if (sig == 0) return {sign, FP8_PRODUCT_ZERO_EXP, 0};
-    return {sign, (exp_a ? exp_a : 1) + (exp_b ? exp_b : 1) - 14, sig};
+struct Fp8DecodeTables {
+    std::array<uint8_t, 256> sig{};
+    std::array<int8_t, 256> exp{};
+    std::array<int8_t, 256> sgn{};
+    std::array<float, 256> abs_f32{};
+    std::array<int8_t, 256> prod_log2_minus6{};
+};
+
+const Fp8DecodeTables& fp8_decode_tables() {
+    static const Fp8DecodeTables t = [] {
+        Fp8DecodeTables out{};
+        for (int b = 0; b < 256; ++b) {
+            const uint8_t u = static_cast<uint8_t>(b);
+            const int exp_field = (u >> 3) & 0x0f;
+            const uint8_t sig = static_cast<uint8_t>((u & 0x07u) | (exp_field ? 0x08u : 0u));
+            out.sig[b] = sig;
+            // Nonzero exponent is in [-6..+8]; zero uses -64 so any sum with
+            // another entry stays in [-128..-56] without overflowing int8_t.
+            out.exp[b] = sig == 0 ? static_cast<int8_t>(-64)
+                                  : static_cast<int8_t>((exp_field ? exp_field : 1) - 7);
+            out.sgn[b] = (u & 0x80u) ? static_cast<int8_t>(-1) : static_cast<int8_t>(0);
+            out.abs_f32[b] = fp8_to_f32(static_cast<uint8_t>(u & 0x7fu));
+        }
+        out.prod_log2_minus6[0] = -64;
+        for (uint32_t p = 1; p < 256; ++p) {
+            out.prod_log2_minus6[p] = static_cast<int8_t>(static_cast<int>(31u - clz32(p)) - 6);
+        }
+        return out;
+    }();
+    return t;
 }
 
-const std::array<std::array<GFloat, 256>, 256>& fp8_product_table() {
-    static const auto table = [] {
-        std::array<std::array<GFloat, 256>, 256> t{};
-        for (int a = 0; a < 256; ++a) {
-            for (int b = 0; b < 256; ++b) {
-                t[a][b] = fp8_product(static_cast<uint8_t>(a), static_cast<uint8_t>(b));
-            }
-        }
-        return t;
-    }();
-    return table;
+struct DecodedFp8 {
+    std::vector<uint8_t> sig;
+    std::vector<int8_t> exp;
+    std::vector<int8_t> sgn;
+};
+
+DecodedFp8 decode_fp8_array(const uint8_t* data, size_t len) {
+    const auto& lut = fp8_decode_tables();
+    DecodedFp8 d;
+    d.sig.resize(len);
+    d.exp.resize(len);
+    d.sgn.resize(len);
+    for (size_t i = 0; i < len; ++i) {
+        const uint8_t b = data[i];
+        d.sig[i] = lut.sig[b];
+        d.exp[i] = lut.exp[b];
+        d.sgn[i] = lut.sgn[b];
+    }
+    return d;
 }
 
 inline bool gfloat_from_f32(float value, GFloat* out) {
@@ -1051,11 +1103,34 @@ inline bool gfloat_to_f32(const GFloat& g, float* out) {
     return true;
 }
 
-GFloat windowed_group_sum(const GFloat* values, size_t count, uint16_t sig_width) {
+inline GFloat normalize_windowed_acc(int64_t acc, int32_t max_exp, uint16_t sig_width) {
     constexpr uint16_t BASE_SIG = 24;
     const bool is_neg_shift = sig_width < BASE_SIG;
     const uint32_t diff = is_neg_shift ? (BASE_SIG - sig_width) : (sig_width - BASE_SIG);
     const int32_t width_i = static_cast<int32_t>(sig_width);
+
+    const bool sign = acc < 0;
+    uint32_t sig = static_cast<uint32_t>(sign ? -acc : acc);
+    if (sig == 0) return {sign, FP8_PRODUCT_ZERO_EXP, 0};
+
+    const int32_t width = 32 - static_cast<int32_t>(clz32(sig));
+    int32_t exp = max_exp + width - width_i;
+    if (width > width_i) sig >>= static_cast<uint32_t>(width - width_i);
+    else sig <<= static_cast<uint32_t>(width_i - width);
+    if (exp < FP32_MIN_NONZERO_EXP) {
+        const int32_t shift = FP32_MIN_NONZERO_EXP - exp;
+        sig = shift >= 32 ? 0u : (sig >> static_cast<uint32_t>(shift));
+        exp = FP32_MIN_NONZERO_EXP;
+    }
+    sig = is_neg_shift ? (sig << diff) : (sig >> diff);
+    if (sig == 0) return {sign, FP8_PRODUCT_ZERO_EXP, 0};
+    return {sign, exp, sig};
+}
+
+GFloat windowed_group_sum(const GFloat* values, size_t count, uint16_t sig_width) {
+    constexpr uint16_t BASE_SIG = 24;
+    const bool is_neg_shift = sig_width < BASE_SIG;
+    const uint32_t diff = is_neg_shift ? (BASE_SIG - sig_width) : (sig_width - BASE_SIG);
 
     bool any = false;
     int32_t max_exp = 0;
@@ -1076,22 +1151,126 @@ GFloat windowed_group_sum(const GFloat* values, size_t count, uint16_t sig_width
         const int64_t aligned = static_cast<int64_t>(shifted >> shift);
         acc += values[i].sign ? -aligned : aligned;
     }
-    const bool sign = acc < 0;
-    uint32_t sig = static_cast<uint32_t>(sign ? -acc : acc);
-    if (sig == 0) return {sign, FP8_PRODUCT_ZERO_EXP, 0};
+    return normalize_windowed_acc(acc, max_exp, sig_width);
+}
 
-    const int32_t width = 32 - static_cast<int32_t>(clz32(sig));
-    int32_t exp = max_exp + width - width_i;
-    if (width > width_i) sig >>= static_cast<uint32_t>(width - width_i);
-    else sig <<= static_cast<uint32_t>(width_i - width);
-    if (exp < FP32_MIN_NONZERO_EXP) {
-        const int32_t shift = FP32_MIN_NONZERO_EXP - exp;
-        sig = shift >= 32 ? 0u : (sig >> static_cast<uint32_t>(shift));
-        exp = FP32_MIN_NONZERO_EXP;
+// Exact 32-product FP8 windowed sum with optional f32 carry, templated on
+// `SIG_WIDTH` (26 for B200, 14 for H100).  Bit-identical to
+// `windowed_group_sum([carry?, prod_0..prod_31], SIG_WIDTH)`.
+template <uint16_t SIG_WIDTH, bool WITH_CARRY>
+inline GFloat windowed_dot32_fp8(const uint8_t* a_sig, const int8_t* a_exp, const int8_t* a_sgn,
+                                 const uint8_t* b_sig, const int8_t* b_exp, const int8_t* b_sgn,
+                                 const GFloat* carry) {
+    constexpr uint16_t BASE_SIG = 24;
+    constexpr bool IS_NEG_SHIFT = SIG_WIDTH < BASE_SIG;
+    constexpr uint32_t DIFF = IS_NEG_SHIFT ? (BASE_SIG - SIG_WIDTH) : (SIG_WIDTH - BASE_SIG);
+    // Product significand is `(sig_a * sig_b) << 17`, then shifted by DIFF:
+    // B200 (26): << 19; H100 (14): << 7.
+    constexpr int PROD_SHIFT = IS_NEG_SHIFT ? (17 - static_cast<int>(DIFF)) : (17 + static_cast<int>(DIFF));
+    const bool has_carry = WITH_CARRY && carry && carry->significand != 0;
+
+#if defined(__AVX2__)
+    const __m256i va_exp = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a_exp));
+    const __m256i vb_exp = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b_exp));
+    const __m256i vp_exp = _mm256_add_epi8(va_exp, vb_exp);
+
+    // Horizontal max across 32 signed int8 lanes.
+    __m128i m16 = _mm_max_epi8(_mm256_castsi256_si128(vp_exp), _mm256_extracti128_si256(vp_exp, 1));
+    m16 = _mm_max_epi8(m16, _mm_srli_si128(m16, 8));
+    m16 = _mm_max_epi8(m16, _mm_srli_si128(m16, 4));
+    m16 = _mm_max_epi8(m16, _mm_srli_si128(m16, 2));
+    m16 = _mm_max_epi8(m16, _mm_srli_si128(m16, 1));
+    const int32_t max_prod_exp = static_cast<int8_t>(_mm_cvtsi128_si32(m16));
+    const bool any_prod = max_prod_exp >= -12;
+
+    if (!any_prod) {
+        if (!has_carry) return {false, FP8_PRODUCT_ZERO_EXP, 0};
+        const uint32_t c_shifted = IS_NEG_SHIFT ? (carry->significand >> DIFF) : (carry->significand << DIFF);
+        const int64_t acc = carry->sign ? -static_cast<int64_t>(c_shifted) : static_cast<int64_t>(c_shifted);
+        return normalize_windowed_acc(acc, carry->exponent, SIG_WIDTH);
     }
-    sig = is_neg_shift ? (sig << diff) : (sig >> diff);
-    if (sig == 0) return {sign, FP8_PRODUCT_ZERO_EXP, 0};
-    return {sign, exp, sig};
+
+    const int32_t max_exp = has_carry ? std::max(carry->exponent, max_prod_exp) : max_prod_exp;
+    const __m256i v_max = _mm256_set1_epi32(max_exp);
+
+    const __m256i va_sig = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a_sig));
+    const __m256i vb_sig = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b_sig));
+    const __m256i va_sgn = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a_sgn));
+    const __m256i vb_sgn = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b_sgn));
+    const __m256i vp_sgn = _mm256_xor_si256(va_sgn, vb_sgn);
+
+    auto accum_8 = [&](const __m128i as8, const __m128i bs8, const __m128i pe8, const __m128i ps8,
+                       __m256i& acc_lo, __m256i& acc_hi) {
+        const __m256i as32 = _mm256_cvtepu8_epi32(as8);
+        const __m256i bs32 = _mm256_cvtepu8_epi32(bs8);
+        const __m256i prod = _mm256_slli_epi32(_mm256_mullo_epi32(as32, bs32), PROD_SHIFT);
+        const __m256i sh = _mm256_sub_epi32(v_max, _mm256_cvtepi8_epi32(pe8));
+        // For x86 AVX2 vpsrlvd, any shift >= 32 (including zero terms with exp <= -56) yields 0.
+        const __m256i aligned = _mm256_srlv_epi32(prod, sh);
+        const __m256i sgn32 = _mm256_cvtepi8_epi32(ps8);
+        const __m256i signed_v = _mm256_sub_epi32(_mm256_xor_si256(aligned, sgn32), sgn32);
+        acc_lo = _mm256_add_epi64(acc_lo, _mm256_cvtepi32_epi64(_mm256_castsi256_si128(signed_v)));
+        acc_hi = _mm256_add_epi64(acc_hi, _mm256_cvtepi32_epi64(_mm256_extracti128_si256(signed_v, 1)));
+    };
+
+    __m256i acc_lo = _mm256_setzero_si256();
+    __m256i acc_hi = _mm256_setzero_si256();
+    const __m128i as_lo = _mm256_castsi256_si128(va_sig);
+    const __m128i as_hi = _mm256_extracti128_si256(va_sig, 1);
+    const __m128i bs_lo = _mm256_castsi256_si128(vb_sig);
+    const __m128i bs_hi = _mm256_extracti128_si256(vb_sig, 1);
+    const __m128i pe_lo = _mm256_castsi256_si128(vp_exp);
+    const __m128i pe_hi = _mm256_extracti128_si256(vp_exp, 1);
+    const __m128i ps_lo = _mm256_castsi256_si128(vp_sgn);
+    const __m128i ps_hi = _mm256_extracti128_si256(vp_sgn, 1);
+
+    accum_8(as_lo, bs_lo, pe_lo, ps_lo, acc_lo, acc_hi);
+    accum_8(_mm_srli_si128(as_lo, 8), _mm_srli_si128(bs_lo, 8),
+            _mm_srli_si128(pe_lo, 8), _mm_srli_si128(ps_lo, 8), acc_lo, acc_hi);
+    accum_8(as_hi, bs_hi, pe_hi, ps_hi, acc_lo, acc_hi);
+    accum_8(_mm_srli_si128(as_hi, 8), _mm_srli_si128(bs_hi, 8),
+            _mm_srli_si128(pe_hi, 8), _mm_srli_si128(ps_hi, 8), acc_lo, acc_hi);
+
+    const __m256i sum4 = _mm256_add_epi64(acc_lo, acc_hi);
+    const __m128i sum2 = _mm_add_epi64(_mm256_castsi256_si128(sum4), _mm256_extracti128_si256(sum4, 1));
+    alignas(16) int64_t lanes2[2];
+    _mm_store_si128(reinterpret_cast<__m128i*>(lanes2), sum2);
+    int64_t acc = lanes2[0] + lanes2[1];
+#else
+    int32_t max_prod_exp = -128;
+    int8_t p_exp[32];
+    for (size_t u = 0; u < 32; ++u) {
+        const int8_t e = static_cast<int8_t>(a_exp[u] + b_exp[u]);
+        p_exp[u] = e;
+        if (e > max_prod_exp) max_prod_exp = e;
+    }
+    const bool any_prod = max_prod_exp >= -12;
+    if (!any_prod) {
+        if (!has_carry) return {false, FP8_PRODUCT_ZERO_EXP, 0};
+        const uint32_t c_shifted = IS_NEG_SHIFT ? (carry->significand >> DIFF) : (carry->significand << DIFF);
+        const int64_t acc = carry->sign ? -static_cast<int64_t>(c_shifted) : static_cast<int64_t>(c_shifted);
+        return normalize_windowed_acc(acc, carry->exponent, SIG_WIDTH);
+    }
+    const int32_t max_exp = has_carry ? std::max(carry->exponent, max_prod_exp) : max_prod_exp;
+    int64_t acc = 0;
+    for (size_t u = 0; u < 32; ++u) {
+        const int32_t sh = max_exp - static_cast<int32_t>(p_exp[u]);
+        if (sh >= 32) continue;
+        const uint32_t shifted = (static_cast<uint32_t>(a_sig[u]) * static_cast<uint32_t>(b_sig[u])) << PROD_SHIFT;
+        const int64_t aligned = static_cast<int64_t>(shifted >> sh);
+        acc += (a_sgn[u] ^ b_sgn[u]) ? -aligned : aligned;
+    }
+#endif
+
+    if (has_carry) {
+        const int32_t c_sh = max_exp - carry->exponent;
+        if (c_sh < 32) {
+            const uint32_t c_shifted = IS_NEG_SHIFT ? (carry->significand >> DIFF) : (carry->significand << DIFF);
+            const int64_t c_aligned = static_cast<int64_t>(c_shifted >> c_sh);
+            acc += carry->sign ? -c_aligned : c_aligned;
+        }
+    }
+    return normalize_windowed_acc(acc, max_exp, SIG_WIDTH);
 }
 
 bool finite_f32_binade(float value, bool* nonzero, int32_t* binade) {
@@ -1140,43 +1319,51 @@ bool exact_f32_sum_binade(float a, float b, bool* nonzero, int32_t* binade) {
 
 bool noise_matmul_fp8(Device device, const uint8_t* e, const uint8_t* f,
                       size_t num_rows, size_t k, std::vector<float>* out) {
-    const auto& prod_table = fp8_product_table();
-    out->assign(num_rows * k, 0.0f);
-    const uint16_t sig_width = device == Device::B200 ? B200_FP8_WIDTH : H100_FP8_WIDTH;
-    GFloat vals[MMA_GROUP_PRODUCTS + 1];
-    for (size_t i = 0; i < num_rows; ++i) {
-        const uint8_t* e_row = e + i * V4_RANK;
-        for (size_t j = 0; j < k; ++j) {
-            const uint8_t* f_row = f + j * V4_RANK;
-            if (device == Device::B200) {
-                for (size_t u = 0; u < V4_RANK; ++u) vals[u] = prod_table[e_row[u]][f_row[u]];
+    const DecodedFp8 de = decode_fp8_array(e, num_rows * V4_RANK);
+    const DecodedFp8 df = decode_fp8_array(f, k * V4_RANK);
+    out->resize(num_rows * k);
+    float* dst = out->data();
+    if (device == Device::B200) {
+        for (size_t i = 0; i < num_rows; ++i) {
+            const size_t eo = i * V4_RANK;
+            const uint8_t* e_sig = de.sig.data() + eo;
+            const int8_t* e_exp = de.exp.data() + eo;
+            const int8_t* e_sgn = de.sgn.data() + eo;
+            float* out_row = dst + i * k;
+            for (size_t j = 0; j < k; ++j) {
+                const size_t fo = j * V4_RANK;
                 float v = 0.0f;
-                if (!gfloat_to_f32(windowed_group_sum(vals, V4_RANK, sig_width), &v)) return false;
-                (*out)[i * k + j] = v == 0.0f ? 0.0f : v;
-            } else {
-                // H100: one rank-32 atom with local = 0.0f, then total = 0.0f + local (canonical +0).
-                vals[0] = {false, -133, 0};
-                for (size_t u = 0; u < V4_RANK; ++u) vals[u + 1] = prod_table[e_row[u]][f_row[u]];
+                const GFloat g = windowed_dot32_fp8<B200_FP8_WIDTH, false>(
+                    e_sig, e_exp, e_sgn,
+                    df.sig.data() + fo, df.exp.data() + fo, df.sgn.data() + fo, nullptr);
+                if (!gfloat_to_f32(g, &v)) return false;
+                out_row[j] = v == 0.0f ? 0.0f : v;
+            }
+        }
+    } else {
+        for (size_t i = 0; i < num_rows; ++i) {
+            const size_t eo = i * V4_RANK;
+            const uint8_t* e_sig = de.sig.data() + eo;
+            const int8_t* e_exp = de.exp.data() + eo;
+            const int8_t* e_sgn = de.sgn.data() + eo;
+            float* out_row = dst + i * k;
+            for (size_t j = 0; j < k; ++j) {
+                const size_t fo = j * V4_RANK;
                 float local = 0.0f;
-                if (!gfloat_to_f32(windowed_group_sum(vals, V4_RANK + 1, sig_width), &local)) return false;
-                float total = 0.0f + local;
+                const GFloat g = windowed_dot32_fp8<H100_FP8_WIDTH, false>(
+                    e_sig, e_exp, e_sgn,
+                    df.sig.data() + fo, df.exp.data() + fo, df.sgn.data() + fo, nullptr);
+                if (!gfloat_to_f32(g, &local)) return false;
+                const float total = 0.0f + local;
                 if (!is_finite_f32(total)) return false;
-                (*out)[i * k + j] = total == 0.0f ? 0.0f : total;
+                out_row[j] = total == 0.0f ? 0.0f : total;
             }
         }
     }
     return true;
 }
 
-bool sample_noise_line(const Hash& line_key, uint8_t side, uint8_t factor, uint32_t line, uint8_t out[V4_RANK]) {
-    uint8_t material[64]{};
-    material[0] = side;
-    material[1] = factor;
-    material[2] = static_cast<uint8_t>(line);
-    material[3] = static_cast<uint8_t>(line >> 8);
-    material[4] = static_cast<uint8_t>(line >> 16);
-    material[5] = static_cast<uint8_t>(line >> 24);
-    const Hash xof = pearl_blake3::keyed_hash(material, 64, line_key);
+inline bool finish_noise_line_from_xof(const Hash& xof, uint8_t out[V4_RANK]) {
     uint64_t sumsq = 0;
     for (size_t i = 0; i < V4_RANK; ++i) {
         const uint64_t mag = static_cast<uint64_t>(xof[i] & 0x7fu) + 1u;
@@ -1189,13 +1376,41 @@ bool sample_noise_line(const Hash& line_key, uint8_t side, uint8_t factor, uint3
         !bf16_div(numer, denom, &scale)) {
         return false;
     }
+    const float scale_f = bf16_to_f32(scale);
     for (size_t i = 0; i < V4_RANK; ++i) {
+        // |xi| in [1..128] is exact in BF16 (<= 7 significand bits).
         const int xi = ((xof[i] & 0x80u) ? -1 : 1) * static_cast<int>((xof[i] & 0x7fu) + 1u);
-        uint16_t xb = 0, entry = 0;
-        if (!f32_to_bf16(static_cast<float>(xi), &xb) ||
-            !bf16_mul(xb, scale, &entry) ||
+        uint16_t entry = 0;
+        if (!f32_to_bf16(static_cast<float>(xi) * scale_f, &entry) ||
             !f32_to_fp8(bf16_to_f32(entry), &out[i])) {
             return false;
+        }
+    }
+    return true;
+}
+
+bool sample_noise_lines(const Hash& line_key, uint8_t side, uint8_t factor,
+                        const uint32_t* lines, size_t count, uint8_t* out) {
+    constexpr size_t BATCH = 64;
+    uint8_t materials[BATCH * 64]{};
+    Hash xofs[BATCH];
+    for (size_t base = 0; base < count; base += BATCH) {
+        const size_t n = std::min(BATCH, count - base);
+        for (size_t b = 0; b < n; ++b) {
+            uint8_t* m = materials + b * 64;
+            const uint32_t line = lines ? lines[base + b] : static_cast<uint32_t>(base + b);
+            m[0] = side;
+            m[1] = factor;
+            m[2] = static_cast<uint8_t>(line);
+            m[3] = static_cast<uint8_t>(line >> 8);
+            m[4] = static_cast<uint8_t>(line >> 16);
+            m[5] = static_cast<uint8_t>(line >> 24);
+        }
+        pearl_blake3::keyed_hash_64_batch(materials, n, line_key, xofs);
+        for (size_t b = 0; b < n; ++b) {
+            if (!finish_noise_line_from_xof(xofs[b], out + (base + b) * V4_RANK)) {
+                return false;
+            }
         }
     }
     return true;
@@ -1249,18 +1464,14 @@ bool open_and_noisy_quantize_side(Device device, uint32_t k,
     }
 
     std::vector<uint8_t> e_noise(num_rows * V4_RANK);
-    for (size_t i = 0; i < num_rows; ++i) {
-        if (!sample_noise_line(e_key, side_id, 0, row_indices[i], e_noise.data() + i * V4_RANK)) {
-            *error = "E noise line generation failed";
-            return false;
-        }
+    if (!sample_noise_lines(e_key, side_id, 0, row_indices.data(), num_rows, e_noise.data())) {
+        *error = "E noise line generation failed";
+        return false;
     }
-    std::vector<uint8_t> f_noise(k * V4_RANK);
-    for (uint32_t j = 0; j < k; ++j) {
-        if (!sample_noise_line(f_key, side_id, 1, j, f_noise.data() + static_cast<size_t>(j) * V4_RANK)) {
-            *error = "F noise line generation failed";
-            return false;
-        }
+    std::vector<uint8_t> f_noise(static_cast<size_t>(k) * V4_RANK);
+    if (!sample_noise_lines(f_key, side_id, 1, nullptr, k, f_noise.data())) {
+        *error = "F noise line generation failed";
+        return false;
     }
     std::vector<float> noise;
     if (!noise_matmul_fp8(device, e_noise.data(), f_noise.data(), num_rows, k, &noise)) {
@@ -1352,9 +1563,15 @@ inline uint64_t log2_fixed(uint64_t n) {
     if (n == 0) return 0;
     const uint64_t w = sig_width_u64(n) - 1;
     const uint64_t normalized = n << (15 - w);
-    auto it = std::upper_bound(LOG_BOUNDS.begin(), LOG_BOUNDS.end(), normalized);
-    const uint64_t fraction = static_cast<uint64_t>((it - LOG_BOUNDS.begin()) - 1);
-    return 64 * w + fraction;
+    // Branchless 6-step upper_bound over 64-entry LOG_BOUNDS.
+    size_t idx = 0;
+    if (LOG_BOUNDS[idx + 32] <= normalized) idx += 32;
+    if (LOG_BOUNDS[idx + 16] <= normalized) idx += 16;
+    if (LOG_BOUNDS[idx + 8] <= normalized) idx += 8;
+    if (LOG_BOUNDS[idx + 4] <= normalized) idx += 4;
+    if (LOG_BOUNDS[idx + 2] <= normalized) idx += 2;
+    if (LOG_BOUNDS[idx + 1] <= normalized) idx += 1;
+    return 64 * w + static_cast<uint64_t>(idx);
 }
 
 inline void bf16_e_star_m(uint16_t code, uint64_t* e_star, uint64_t* m) {
@@ -1364,35 +1581,45 @@ inline void bf16_e_star_m(uint16_t code, uint64_t* e_star, uint64_t* m) {
     else { *e_star = exp; *m = 128 + mant; }
 }
 
-uint64_t compute_lambda(Device device, uint16_t alpha, uint16_t x, uint16_t l2f) {
-    uint64_t ae = 0, am = 0, xe = 0, xm = 0, le = 0, lm = 0;
-    bf16_e_star_m(alpha, &ae, &am);
-    bf16_e_star_m(x, &xe, &xm);
-    bf16_e_star_m(l2f, &le, &lm);
+struct RowLambdaCtx {
+    uint64_t ae = 0;
+    uint64_t am = 0;
+    uint64_t sigma_norm = 0;
+    uint64_t sigma_norm_sq = 0;
+    uint64_t sigma_enc = 0;
+    uint64_t lambda_noise = 0;
 
-    uint64_t x_norm = 0, x_enc = 0;
-    if (xm != 0) {
+    static RowLambdaCtx make(Device device, uint16_t alpha, uint16_t l2f) {
+        RowLambdaCtx c;
+        uint64_t le = 0, lm = 0;
+        bf16_e_star_m(alpha, &c.ae, &c.am);
+        bf16_e_star_m(l2f, &le, &lm);
+        const uint64_t sigma_prod = c.am * lm;
+        const uint64_t sigma_wide = sigma_prod >= (1ull << 15) ? 1ull : 0ull;
+        c.sigma_norm = sigma_prod << (1 - sigma_wide);
+        c.sigma_norm_sq = c.sigma_norm * c.sigma_norm;
+        c.sigma_enc = c.ae + le + sigma_wide + device_sigma_enc_offset(device);
+        c.lambda_noise = 128 * c.sigma_enc - 2624 + log2_fixed(c.sigma_norm_sq >> 17);
+        return c;
+    }
+
+    inline uint32_t eval(uint16_t x) const {
+        uint64_t xe = 0, xm = 0;
+        bf16_e_star_m(x, &xe, &xm);
+        if (xm == 0) return static_cast<uint32_t>(lambda_noise);
         const uint64_t prod = am * xm;
         const uint64_t w = sig_width_u64(prod);
-        x_norm = prod << (16 - w);
-        x_enc = ae + xe - 1 + w;
+        const uint64_t x_norm = prod << (16 - w);
+        const uint64_t x_enc = ae + xe - 1 + w;
+        const bool x_dom = x_enc >= sigma_enc;
+        const uint64_t gap = x_dom ? (x_enc - sigma_enc) : (sigma_enc - x_enc);
+        const uint64_t x_norm_sq = x_norm * x_norm;
+        const uint64_t big_sq = x_dom ? x_norm_sq : sigma_norm_sq;
+        const uint64_t small_sq = x_dom ? sigma_norm_sq : x_norm_sq;
+        const uint64_t sum_sq = gap >= FAR_GAP ? big_sq : (big_sq + (small_sq >> (2 * gap)));
+        return static_cast<uint32_t>(128 * (x_dom ? x_enc : sigma_enc) - 2624 + log2_fixed(sum_sq >> 17));
     }
-    const uint64_t sigma_prod = am * lm;
-    const uint64_t sigma_wide = sigma_prod >= (1ull << 15) ? 1ull : 0ull;
-    const uint64_t sigma_norm = sigma_prod << (1 - sigma_wide);
-    const uint64_t sigma_enc = ae + le + sigma_wide + device_sigma_enc_offset(device);
-
-    const bool x_dom = (x_enc >= sigma_enc) && (x_norm != 0);
-    const uint64_t gap = x_enc >= sigma_enc ? (x_enc - sigma_enc) : (sigma_enc - x_enc);
-    const bool far = gap >= FAR_GAP;
-    const uint64_t near_gap = far ? 0 : gap;
-    const uint64_t norm_big = x_dom ? x_norm : sigma_norm;
-    const uint64_t norm_small = x_dom ? sigma_norm : x_norm;
-    const uint64_t quotient = (norm_small * norm_small) >> (2 * near_gap);
-    const uint64_t sum_sq = norm_big * norm_big + (far ? 0ull : quotient);
-    const uint64_t kappa = sum_sq >> 17;
-    return 128 * std::max(x_enc, sigma_enc) - 2624 + log2_fixed(kappa);
-}
+};
 
 uint64_t grid_exponent_from_binades(Device device, bool has_z, int32_t z_exp, bool has_m, int32_t m_exp) {
     if (!has_z && !has_m) return 0;
@@ -1401,10 +1628,6 @@ uint64_t grid_exponent_from_binades(Device device, bool has_z, int32_t z_exp, bo
     const int64_t q = (has_z && has_m) ? std::max(z_q, m_q) : (has_z ? z_q : m_q);
     const int64_t encoded = q + GRID_EXPONENT_BIAS;
     return encoded > 0 ? static_cast<uint64_t>(encoded) : 0;
-}
-
-inline bool is_skippable(uint64_t la, uint64_t lb, uint64_t e_grid) {
-    return e_grid != 0 && (la + lb) < (128 * e_grid + SKIP_THRESHOLD_OFFSET);
 }
 
 bool evaluate_jackpot_policy(Device device, const BuiltSide& a, const BuiltSide& b,
@@ -1441,69 +1664,108 @@ bool evaluate_jackpot_policy(Device device, const BuiltSide& a, const BuiltSide&
         if (sigma < delta * 8.0) { *error = "jackpot policy rejected: B noise floor"; return false; }
     }
 
-    // Precompute lambda scores for checks 3 & 4.
-    std::vector<uint64_t> a_lambda(static_cast<size_t>(h) * k);
+    // Precompute lambda scores for checks 3 & 4 (row constants hoisted).
+    std::vector<uint32_t> a_lambda(static_cast<size_t>(h) * k);
+    std::vector<uint32_t> a_lambda_noise(h);
     for (size_t i = 0; i < h; ++i) {
         if ((a.alpha[i] & 0x7f80u) == 0 || (a.l2[i] & 0x7f80u) == 0) {
             *error = "non-normal alpha or l2 on side A";
             return false;
         }
-        for (size_t u = 0; u < k; ++u) {
-            a_lambda[i * k + u] = compute_lambda(device, a.alpha[i], a.clean[i * k + u], a.l2[i]);
-        }
+        const RowLambdaCtx ctx = RowLambdaCtx::make(device, a.alpha[i], a.l2[i]);
+        a_lambda_noise[i] = static_cast<uint32_t>(ctx.lambda_noise);
+        const uint16_t* clean_row = a.clean.data() + i * k;
+        uint32_t* lam_row = a_lambda.data() + i * k;
+        for (size_t u = 0; u < k; ++u) lam_row[u] = ctx.eval(clean_row[u]);
     }
-    std::vector<uint64_t> b_lambda(static_cast<size_t>(w) * k);
+    std::vector<uint32_t> b_lambda(static_cast<size_t>(w) * k);
+    std::vector<uint32_t> b_lambda_noise(w);
     for (size_t j = 0; j < w; ++j) {
         if ((b.alpha[j] & 0x7f80u) == 0 || (b.l2[j] & 0x7f80u) == 0) {
             *error = "non-normal alpha or l2 on side B";
             return false;
         }
-        for (size_t u = 0; u < k; ++u) {
-            b_lambda[j * k + u] = compute_lambda(device, b.alpha[j], b.clean[j * k + u], b.l2[j]);
-        }
+        const RowLambdaCtx ctx = RowLambdaCtx::make(device, b.alpha[j], b.l2[j]);
+        b_lambda_noise[j] = static_cast<uint32_t>(ctx.lambda_noise);
+        const uint16_t* clean_row = b.clean.data() + j * k;
+        uint32_t* lam_row = b_lambda.data() + j * k;
+        for (size_t u = 0; u < k; ++u) lam_row[u] = ctx.eval(clean_row[u]);
     }
 
     // Check 3: replay A' @ B'^T and count skippable summands.
-    const auto& prod_table = fp8_product_table();
+    const auto& lut = fp8_decode_tables();
+    const DecodedFp8 da = decode_fp8_array(a.noised.data(), a.noised.size());
+    const DecodedFp8 db = decode_fp8_array(b.noised.data(), b.noised.size());
     std::vector<float> acc(static_cast<size_t>(h) * w, 0.0f);
     uint64_t skippable = 0;
     const uint64_t skip_budget = (static_cast<uint64_t>(k) * h * w) / 20ull;
 
     if (device == Device::B200) {
-        std::vector<float> a_prime(static_cast<size_t>(h) * k);
-        std::vector<float> b_prime(static_cast<size_t>(w) * k);
-        for (size_t idx = 0; idx < a_prime.size(); ++idx) a_prime[idx] = fp8_to_f32(a.noised[idx]);
-        for (size_t idx = 0; idx < b_prime.size(); ++idx) b_prime[idx] = fp8_to_f32(b.noised[idx]);
+        std::vector<float> a_abs(static_cast<size_t>(h) * k);
+        std::vector<float> b_abs(static_cast<size_t>(w) * k);
+        for (size_t idx = 0; idx < a_abs.size(); ++idx) a_abs[idx] = lut.abs_f32[a.noised[idx]];
+        for (size_t idx = 0; idx < b_abs.size(); ++idx) b_abs[idx] = lut.abs_f32[b.noised[idx]];
 
-        GFloat terms[MMA_GROUP_PRODUCTS + 1];
         for (size_t i = 0; i < h; ++i) {
-            const uint8_t* a_row = a.noised.data() + i * k;
-            const float* ap_row = a_prime.data() + i * k;
-            const uint64_t* la_row = a_lambda.data() + i * k;
+            const size_t ao = i * k;
+            const uint8_t* a_sig_row = da.sig.data() + ao;
+            const int8_t* a_exp_row = da.exp.data() + ao;
+            const int8_t* a_sgn_row = da.sgn.data() + ao;
+            const float* aa_row = a_abs.data() + ao;
+            const uint32_t* la_row = a_lambda.data() + ao;
             for (size_t j = 0; j < w; ++j) {
-                const uint8_t* b_row = b.noised.data() + j * k;
-                const float* bp_row = b_prime.data() + j * k;
-                const uint64_t* lb_row = b_lambda.data() + j * k;
+                const size_t bo = j * k;
+                const uint8_t* b_sig_row = db.sig.data() + bo;
+                const int8_t* b_exp_row = db.exp.data() + bo;
+                const int8_t* b_sgn_row = db.sgn.data() + bo;
+                const float* ba_row = b_abs.data() + bo;
+                const uint32_t* lb_row = b_lambda.data() + bo;
                 float carry = 0.0f;
                 float mag = 0.0f;
+#if defined(__AVX2__)
+                __m256 v_mag = _mm256_setzero_ps();
+#endif
                 for (size_t base = 0; base < k; base += MMA_GROUP_PRODUCTS) {
-                    if (!gfloat_from_f32(carry, &terms[0])) { *error = "non-finite B200 carry"; return false; }
+                    GFloat carry_gf{};
+                    if (!gfloat_from_f32(carry, &carry_gf)) { *error = "non-finite B200 carry"; return false; }
+#if defined(__AVX2__)
+                    for (size_t u = 0; u < MMA_GROUP_PRODUCTS; u += 8) {
+                        const __m256 p = _mm256_mul_ps(
+                            _mm256_loadu_ps(aa_row + base + u),
+                            _mm256_loadu_ps(ba_row + base + u));
+                        v_mag = _mm256_max_ps(v_mag, p);
+                    }
+#else
                     for (size_t u = 0; u < MMA_GROUP_PRODUCTS; ++u) {
-                        terms[u + 1] = prod_table[a_row[base + u]][b_row[base + u]];
-                        const float prod_abs = std::fabs(ap_row[base + u] * bp_row[base + u]);
+                        const float prod_abs = aa_row[base + u] * ba_row[base + u];
                         if (prod_abs > mag) mag = prod_abs;
                     }
-                    if (!gfloat_to_f32(windowed_group_sum(terms, MMA_GROUP_PRODUCTS + 1, B200_FP8_WIDTH), &carry)) {
+#endif
+                    const GFloat g = windowed_dot32_fp8<B200_FP8_WIDTH, true>(
+                        a_sig_row + base, a_exp_row + base, a_sgn_row + base,
+                        b_sig_row + base, b_exp_row + base, b_sgn_row + base,
+                        &carry_gf);
+                    if (!gfloat_to_f32(g, &carry)) {
                         *error = "B200 group sum overflow";
                         return false;
                     }
                     const float c_abs = std::fabs(carry);
                     if (c_abs > mag) mag = c_abs;
                 }
+#if defined(__AVX2__)
+                {
+                    const __m128 m4 = _mm_max_ps(_mm256_castps256_ps128(v_mag), _mm256_extractf128_ps(v_mag, 1));
+                    const __m128 m2 = _mm_max_ps(m4, _mm_movehl_ps(m4, m4));
+                    const __m128 m1 = _mm_max_ss(m2, _mm_shuffle_ps(m2, m2, 1));
+                    const float prod_mag = _mm_cvtss_f32(m1);
+                    if (prod_mag > mag) mag = prod_mag;
+                }
+#endif
                 // Singleton re-sum canonicalizes -0 to +0.
-                if (!gfloat_from_f32(carry, &terms[0])) { *error = "non-finite B200 final carry"; return false; }
+                GFloat final_gf{};
+                if (!gfloat_from_f32(carry, &final_gf)) { *error = "non-finite B200 final carry"; return false; }
                 float final_val = 0.0f;
-                if (!gfloat_to_f32(windowed_group_sum(terms, 1, B200_FP8_WIDTH), &final_val)) {
+                if (!gfloat_to_f32(windowed_group_sum(&final_gf, 1, B200_FP8_WIDTH), &final_val)) {
                     *error = "B200 final value overflow";
                     return false;
                 }
@@ -1514,23 +1776,38 @@ bool evaluate_jackpot_policy(Device device, const BuiltSide& a, const BuiltSide&
                 if (!finite_f32_binade(mag, &has_mag, &mag_exp)) { *error = "non-finite B200 magnitude"; return false; }
                 const uint64_t e_grid = grid_exponent_from_binades(Device::B200, has_mag, mag_exp, has_mag, mag_exp);
                 if (e_grid != 0) {
-                    for (size_t u = 0; u < k; ++u) {
-                        if (is_skippable(la_row[u], lb_row[u], e_grid)) ++skippable;
+                    const uint64_t thresh64 = 128 * e_grid + SKIP_THRESHOLD_OFFSET;
+                    if (thresh64 <= 0xffffffffull) {
+                        const uint32_t thresh = static_cast<uint32_t>(thresh64);
+                        uint32_t local_skip = 0;
+                        for (size_t u = 0; u < k; ++u) {
+                            local_skip += (la_row[u] + lb_row[u] < thresh) ? 1u : 0u;
+                        }
+                        skippable += local_skip;
+                    } else {
+                        for (size_t u = 0; u < k; ++u) {
+                            if (static_cast<uint64_t>(la_row[u]) + lb_row[u] < thresh64) ++skippable;
+                        }
                     }
                 }
             }
         }
     } else {
         // H100: 128-product windows, 14-bit window width, reset-and-promote with exact M/Z binades.
-        GFloat terms[MMA_GROUP_PRODUCTS + 1];
         const size_t num_windows = (k + H100_WINDOW_PRODUCTS - 1) / H100_WINDOW_PRODUCTS;
         std::vector<std::pair<bool, int32_t>> z_windows(num_windows);
         for (size_t i = 0; i < h; ++i) {
-            const uint8_t* a_row = a.noised.data() + i * k;
-            const uint64_t* la_row = a_lambda.data() + i * k;
+            const size_t ao = i * k;
+            const uint8_t* a_sig_row = da.sig.data() + ao;
+            const int8_t* a_exp_row = da.exp.data() + ao;
+            const int8_t* a_sgn_row = da.sgn.data() + ao;
+            const uint32_t* la_row = a_lambda.data() + ao;
             for (size_t j = 0; j < w; ++j) {
-                const uint8_t* b_row = b.noised.data() + j * k;
-                const uint64_t* lb_row = b_lambda.data() + j * k;
+                const size_t bo = j * k;
+                const uint8_t* b_sig_row = db.sig.data() + bo;
+                const int8_t* b_exp_row = db.exp.data() + bo;
+                const int8_t* b_sgn_row = db.sgn.data() + bo;
+                const uint32_t* lb_row = b_lambda.data() + bo;
                 float total = 0.0f;
                 bool has_m = false;
                 int32_t m_exp = 0;
@@ -1544,17 +1821,24 @@ bool evaluate_jackpot_policy(Device device, const BuiltSide& a, const BuiltSide&
                     bool has_z = false;
                     int32_t z_exp = 0;
                     for (size_t atom = win_start; atom < win_end; atom += MMA_GROUP_PRODUCTS) {
-                        if (!gfloat_from_f32(local, &terms[0])) { *error = "non-finite H100 local"; return false; }
+                        GFloat local_gf{};
+                        if (!gfloat_from_f32(local, &local_gf)) { *error = "non-finite H100 local"; return false; }
                         for (size_t u = 0; u < MMA_GROUP_PRODUCTS; ++u) {
-                            const GFloat prod = prod_table[a_row[atom + u]][b_row[atom + u]];
-                            terms[u + 1] = prod;
-                            if (prod.significand != 0) {
-                                const int32_t p_exp = prod.exponent + static_cast<int32_t>(31u - clz32(prod.significand)) - 23;
+                            const uint32_t prod_sig = static_cast<uint32_t>(a_sig_row[atom + u]) *
+                                                      static_cast<uint32_t>(b_sig_row[atom + u]);
+                            if (prod_sig != 0) {
+                                const int32_t p_exp = static_cast<int32_t>(a_exp_row[atom + u]) +
+                                                      static_cast<int32_t>(b_exp_row[atom + u]) +
+                                                      static_cast<int32_t>(lut.prod_log2_minus6[prod_sig]);
                                 update_max(has_z, z_exp, true, p_exp);
                                 update_max(has_m, m_exp, true, p_exp);
                             }
                         }
-                        if (!gfloat_to_f32(windowed_group_sum(terms, MMA_GROUP_PRODUCTS + 1, H100_FP8_WIDTH), &local)) {
+                        const GFloat g = windowed_dot32_fp8<H100_FP8_WIDTH, true>(
+                            a_sig_row + atom, a_exp_row + atom, a_sgn_row + atom,
+                            b_sig_row + atom, b_exp_row + atom, b_sgn_row + atom,
+                            &local_gf);
+                        if (!gfloat_to_f32(g, &local)) {
                             *error = "H100 group sum overflow";
                             return false;
                         }
@@ -1580,8 +1864,9 @@ bool evaluate_jackpot_policy(Device device, const BuiltSide& a, const BuiltSide&
                     if (e_grid == 0) continue;
                     const size_t start = win * H100_WINDOW_PRODUCTS;
                     const size_t end = std::min<size_t>(start + H100_WINDOW_PRODUCTS, k);
+                    const uint64_t thresh64 = 128 * e_grid + SKIP_THRESHOLD_OFFSET;
                     for (size_t u = start; u < end; ++u) {
-                        if (is_skippable(la_row[u], lb_row[u], e_grid)) ++skippable;
+                        if (static_cast<uint64_t>(la_row[u]) + lb_row[u] < thresh64) ++skippable;
                     }
                 }
             }
@@ -1595,7 +1880,8 @@ bool evaluate_jackpot_policy(Device device, const BuiltSide& a, const BuiltSide&
     // Check 4: per-row noise coverage.
     const uint64_t cov_threshold = div_ceil_u64(static_cast<uint64_t>(k) * COVERAGE_SCALE * COVERAGE_SCALE, NOISE_COVERAGE_MIN_INVERSE);
     const auto gs_pair = device_downscale_g(device);
-    auto check_coverage = [&](const BuiltSide& side, const std::vector<uint64_t>& lambdas) -> bool {
+    auto check_coverage = [&](const BuiltSide& side, const std::vector<uint32_t>& lambdas,
+                              const std::vector<uint32_t>& lambda_noises) -> bool {
         const size_t rows = side.alpha.size();
         for (size_t i = 0; i < rows; ++i) {
             const float scaled_rms = bf16_to_f32(side.alpha[i]) * bf16_to_f32(side.l2[i]);
@@ -1616,12 +1902,13 @@ bool evaluate_jackpot_policy(Device device, const BuiltSide& a, const BuiltSide&
                 coeff = COVERAGE_SCALE / 8ull;
                 kernel_cap = 8ull * cap;
             }
-            const uint64_t lambda_noise = compute_lambda(device, side.alpha[i], 0, side.l2[i]);
+            const uint32_t lambda_noise = lambda_noises[i];
             uint64_t kernel_sum = 0;
+            const uint32_t* lam_row = lambdas.data() + i * k;
             for (size_t u = 0; u < k; ++u) {
-                const uint64_t lam = lambdas[i * k + u];
+                const uint32_t lam = lam_row[u];
                 if (lam < lambda_noise) return false;
-                const uint64_t d = lam - lambda_noise;
+                const uint32_t d = lam - lambda_noise;
                 const uint64_t k_val = d < GAUSSIAN_KERNEL.size() ? static_cast<uint64_t>(GAUSSIAN_KERNEL[d]) : 0ull;
                 kernel_sum += std::min(k_val, kernel_cap);
             }
@@ -1629,7 +1916,7 @@ bool evaluate_jackpot_policy(Device device, const BuiltSide& a, const BuiltSide&
         }
         return true;
     };
-    if (!check_coverage(a, a_lambda) || !check_coverage(b, b_lambda)) {
+    if (!check_coverage(a, a_lambda, a_lambda_noise) || !check_coverage(b, b_lambda, b_lambda_noise)) {
         *error = "jackpot policy rejected: noise coverage";
         return false;
     }

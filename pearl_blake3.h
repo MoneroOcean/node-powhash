@@ -29,6 +29,10 @@ Hash keyed_hash(const uint8_t* data, size_t length, const Hash& key);
 Hash chunk_cv(const uint8_t* data, size_t length, uint64_t chunk_index, const Hash& key);
 Hash parent_cv(const Hash& left, const Hash& right, const Hash& key, bool root);
 
+// Batched keyed BLAKE3 over `count` independent 64-byte inputs (contiguous
+// `count * 64` bytes).  Used by Pearl V4 noise line generation.
+void keyed_hash_64_batch(const uint8_t* blocks, size_t count, const Hash& key, Hash* out);
+
 inline Hash hash(const std::vector<uint8_t>& data) {
     return hash(data.data(), data.size());
 }
